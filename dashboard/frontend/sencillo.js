@@ -117,6 +117,10 @@
       LABORATORIOS.some((l) => l.id === borrador.laboratorio && l.disponible) ? borrador.laboratorio : "EDAG");
     const [conVideo, setConVideo] = useState(() => borrador.conVideo !== false);
     const [etapa, setEtapa] = useState(() => (["1ST", "2ST"].includes(borrador.etapa) ? borrador.etapa : ""));
+    // P55 · nombre del Excel de salida, igual que en «Procesar carpeta» (vacío = resultado_maestro.xlsx)
+    const [nombreExcel, setNombreExcel] = useState(() => (typeof borrador.nombreExcel === "string"
+      ? borrador.nombreExcel : cargarRutasRecientes()[0]?.nombre_excel || ""));
+    const [sobrescribirExcel, setSobrescribirExcel] = useState(() => borrador.sobrescribirExcel === true);
     const idioma = window.OCR_I18N?.get?.() || "es";
     const [estado, setEstado] = useState(undefined);
     const [errorEstado, setErrorEstado] = useState(null);
@@ -134,7 +138,8 @@
     const [dudas, setDudas] = useState(null);
     const [abriendoDudas, setAbriendoDudas] = useState(false);
 
-    useEffect(() => { guardarBorrador({ ruta, laboratorio, conVideo, etapa }); }, [ruta, laboratorio, conVideo, etapa]);
+    useEffect(() => { guardarBorrador({ ruta, laboratorio, conVideo, etapa, nombreExcel, sobrescribirExcel }); },
+      [ruta, laboratorio, conVideo, etapa, nombreExcel, sobrescribirExcel]);
 
     const refrescarProyectos = useCallback(() => {
       pedirJSON("/api/proyectos")
@@ -195,7 +200,7 @@
 
     function cambiarIdioma(codigo) {
       if (codigo === idioma) return;
-      guardarBorrador({ ruta, laboratorio, conVideo, etapa });   // `set` recarga la página
+      guardarBorrador({ ruta, laboratorio, conVideo, etapa, nombreExcel, sobrescribirExcel });   // `set` recarga la página
       window.OCR_I18N?.set?.(codigo);
     }
     async function pegar() {
@@ -229,7 +234,7 @@
       setEnviando(true);
       try {
         await enviarJSON("/api/pipeline", {
-          ruta: ruta.trim(), nombre_excel: null, sobrescribir_excel: false,
+          ruta: ruta.trim(), nombre_excel: nombreExcel.trim() || null, sobrescribir_excel: sobrescribirExcel,
           tipo_st: etapa || null, ruta_plantilla: null, plantilla_id: null,
           modo_ejecucion: "completo", perfil_rendimiento: "alto",
           contenido: conVideo ? "todo" : "fotos",
@@ -246,7 +251,7 @@
             usuario: "dashboard",
           },
         });
-        const nueva = { ruta: ruta.trim(), nombre_excel: "", idiomas_exportacion: [idioma],
+        const nueva = { ruta: ruta.trim(), nombre_excel: nombreExcel.trim(), idiomas_exportacion: [idioma],
           usado_en: new Date().toISOString() };
         const actualizadas = [nueva, ...recientes.filter((item) => item.ruta !== nueva.ruta)];
         setRecientes(actualizadas);
@@ -452,6 +457,22 @@
             </label>
             <p class="sen-ayuda">${conVideo ? t("Lee las fotos y analiza los vídeos.") : t("Sólo las fotos. Termina antes.")}</p>
           </div>
+        </div>
+
+        <div class="sen-paso">
+          <label class="sen-etiqueta" for="sen-nombre-excel"><span class="sen-num">5</span>${t("Nombre del Excel de salida")}</label>
+          <input id="sen-nombre-excel" class="campo" type="text" maxLength=${128}
+            placeholder="resultado_maestro.xlsx" value=${nombreExcel} autocomplete="off" spellcheck="false"
+            onInput=${(e) => setNombreExcel(e.target.value)} disabled=${enviando}
+            aria-describedby="sen-ayuda-excel sen-ayuda-sobrescribir" />
+          <p id="sen-ayuda-excel" class="sen-ayuda">${t("Opcional. Si lo omites se usará")} <span class="mono">resultado_maestro.xlsx</span>.</p>
+          <label class="sen-casilla opcion-sobrescribir">
+            <input type="checkbox" checked=${sobrescribirExcel} disabled=${enviando}
+              onChange=${(e) => setSobrescribirExcel(e.target.checked)} />
+            ${t("Sobrescribir el Excel si ya existe")}
+          </label>
+          <p id="sen-ayuda-sobrescribir" class="sen-ayuda">${t("Si está desactivado, se conserva el anterior y se crea, por ejemplo,")}
+            <span class="mono"> ${(nombreExcel.trim() || "resultado_maestro.xlsx").replace(/\.xlsx$/i, "")}_1.xlsx</span>.</p>
         </div>
 
         <button class="boton boton-primario sen-boton sen-procesar sen-grande" type="submit"

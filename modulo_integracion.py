@@ -151,6 +151,60 @@ def candidatos_de_lectura(caso: dict, foto: dict, lectura: dict, ganchos_foto=()
     return salida
 
 
+SERIE_EN_DATAMATRIX = re.compile(r"(\d{3})\s?ZRZ\s?(\d{7})([0-9A-Z$%/+.\-])")
+
+
+def serie_de_datamatrix_modulo(ruta: str) -> dict:
+    """P55 · Serie del módulo desde el DataMatrix de SU etiqueta (no el del tablero).
+
+    El lector del tablero descarta a propósito los DataMatrix con «ZRZ» porque son del módulo;
+    aquí se aprovechan. Sólo se acepta una serie que cumple el dígito de control Code 39 (mód 43):
+    por azar lo cumpliría 1 de cada 43 lecturas erróneas. Devuelve {} si no hay zxing-cpp,
+    no hay código o ninguna serie lo cumple. Nunca lanza.
+    """
+    try:
+        import cv2
+        import numpy as np
+        from utilidades import tablero_campos as T
+        from tablero_integracion import valida_code39
+        if T.zxingcpp is None:
+            return {}
+        imagen = cv2.imdecode(np.fromfile(str(ruta), dtype=np.uint8), cv2.IMREAD_COLOR)
+        if imagen is None:
+            return {}
+        alto, ancho = imagen.shape[:2]
+        formato = T.zxingcpp.BarcodeFormat.DataMatrix
+
+        def leer(vista):
+            # búsqueda profunda si la versión la admite (try_rotate / try_downscale / try_harder);
+            # si no, la llamada básica. Ver la documentación de zxing-cpp sobre códigos difíciles.
+            for opciones in ({"try_rotate": True, "try_downscale": True, "try_harder": True},
+                             {"try_rotate": True, "try_downscale": True}, {}):
+                try:
+                    return T.zxingcpp.read_barcodes(vista, formats=formato, **opciones)
+                except TypeError:
+                    continue
+            return T.zxingcpp.read_barcodes(vista)
+
+        gris = cv2.cvtColor(imagen, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gris)
+        vistas = []
+        for escala in (min(1.0, 2000 / max(alto, ancho)), min(1.0, 1200 / max(alto, ancho))):
+            for base in (imagen, clahe):                  # contraste local sólo si lo anterior falla
+                vistas.append(base if escala >= 0.999 else cv2.resize(base, None, fx=escala, fy=escala,
+                                                                        interpolation=cv2.INTER_AREA))
+        for vista in vistas:
+            for resultado in leer(vista):
+                texto = str(getattr(resultado, "text", "") or "").upper()
+                for m in SERIE_EN_DATAMATRIX.finditer(texto):
+                    serie = f"{m.group(1)} ZRZ{m.group(2)}{m.group(3)}"
+                    if valida_code39(serie):
+                        return {"valor": serie, "payload": texto[:200]}
+    except Exception:                                             # noqa: BLE001
+        return {}
+    return {}
+
+
 def _fotos_por_protocolo(fotos: list[dict], textos: dict[str, str], maximo: int, rescate: int):
     """P50 · protocolos en cascada: si uno no encuentra la etiqueta, se pasa al siguiente.
 
@@ -172,7 +226,7 @@ def _fotos_por_protocolo(fotos: list[dict], textos: dict[str, str], maximo: int,
 
 def procesar_caso_modulo(caso: dict, fotos: list[dict], textos: dict[str, str], *,
                          maximo_fotos: int = 6, lector=None, cache=None, control=None,
-                         maximo_rescate: int = 6) -> dict:
+                         maximo_rescate: int = 6, lector_datamatrix=None) -> dict:
     lector = lector or LectorModulo()
     candidatos, lecturas, alertas, desde_cache = [], [], [], 0
     protocolos_usados, elegidas_total = [], 0
@@ -200,6 +254,26 @@ def procesar_caso_modulo(caso: dict, fotos: list[dict], textos: dict[str, str], 
                 if huella:
                     cache.guardar(huella, "modulo2", lectura)
             nuevos = candidatos_de_lectura(caso, foto, lectura, ganchos(textos.get(rel, "")))
+            # P55 · la serie también sale del DataMatrix de la etiqueta del módulo (voto independiente
+            # del texto vertical, validado por dígito de control). Caché propia por contenido de foto.
+            if lectura.get("es_modulo") or lectura.get("prototipo") or ganchos(textos.get(rel, "")):
+                dm = cache.obtener(huella, "dm_modulo") if huella else None
+                if dm is None:
+                    dm = (lector_datamatrix or serie_de_datamatrix_modulo)(str(foto.get("ruta")))
+                    if huella:
+                        cache.guardar(huella, "dm_modulo", dm)
+                if dm.get("valor"):
+                    nuevos.append({
+                        "proyecto": caso.get("project_id"), "etapa": caso.get("tipo_st"),
+                        "caso": caso.get("case_key"), "componente": "bolsa_aire", "fuente": "etiqueta_modulo",
+                        "imagen": foto.get("ruta_relativa"), "imagen_absoluta": foto.get("ruta"),
+                        "fase": foto.get("fase"), "tor": None, "orientacion_grados": 0, "transformaciones": [],
+                        "valido_catalogo": True, "valido_regex": True, "confirmacion_manual": False,
+                        "etiqueta": "modulo", "version_procesamiento": VERSION,
+                        "clave": "module_serial_number", "valor_original": dm["valor"],
+                        "valor_normalizado": dm["valor"], "bbox_original": None, "confianza_ocr": 0.97,
+                        "regla_aplicada": "datamatrix_modulo_control_code39",
+                        "payload_datamatrix": dm.get("payload", "")})
             candidatos.extend(nuevos)
             encontro = encontro or bool(lectura.get("es_modulo"))
             lecturas.append({"foto": rel, "protocolo": protocolo, "ganchos": ganchos(textos.get(rel, "")),

@@ -383,6 +383,28 @@ function dividirPoligonoVertical(poligono) {
   return [[a,sup,inf,d],[sup,b,c,inf]];
 }
 const firmaUnidad = (unidad) => `${textoUnidad(unidad)}|${JSON.stringify(unidad?.bbox || null)}`;
+// P55 · contorno real de un renglón (poligono_lectura) en orden de IMAGEN
+// (sup-izq, sup-der, inf-der, inf-izq). El bbox recto de un renglón inclinado o
+// en perspectiva incluye texto vecino y tela; el contorno no. Se reordena por
+// posición para que el recorte conserve la orientación de la foto y las cuatro
+// variantes 0/90/180/270 sigan significando lo mismo que con el bbox.
+function poligonoRenglonImagen(unidad, dimensiones) {
+  const pts = unidad?.poligono_lectura;
+  if (!Array.isArray(pts) || pts.length !== 4 || !Array.isArray(dimensiones) || dimensiones.length !== 2) return null;
+  const [ancho, alto] = dimensiones.map(Number);
+  if (!(ancho > 1 && alto > 1)) return null;
+  const p = pts.map(q => [Number(q?.[0]), Number(q?.[1])]);
+  if (p.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y))) return null;
+  const lim = (v, max) => Math.min(max - 0.5, Math.max(0, v));
+  const suma = p.map(([x, y]) => x + y), dif = p.map(([x, y]) => y - x);
+  const idx = (arr, f) => arr.indexOf(f(...arr));
+  const orden = [idx(suma, Math.min), idx(dif, Math.min), idx(suma, Math.max), idx(dif, Math.max)];
+  if (new Set(orden).size !== 4) return null;
+  const salida = orden.map(i => [lim(p[i][0], ancho), lim(p[i][1], alto)]);
+  const area = 0.5 * Math.abs(salida.reduce((acc, [x, y], i) => {
+    const [x2, y2] = salida[(i + 1) % 4]; return acc + x * y2 - y * x2; }, 0));
+  return area >= 4 ? salida : null;
+}
 function unidadesOcr(ocr = {}) {
   const lineas = (ocr.lineas_texto || []).map((u) => ({ ...u, tipo_unidad: "renglón" }));
   // Un renglón ya contiene sus tokens: no mostramos ambas representaciones.
@@ -2364,7 +2386,9 @@ function HerramientasRegion({item, bbox, poligono = null, pruebaId = null, onTex
   const [estrategiaAprendida, setEstrategiaAprendida] = useState(null);
   const [candidataAprendida, setCandidataAprendida] = useState(null);
   const firmaCandidatos = JSON.stringify(Array.isArray(candidatos) ? candidatos : []);
-  const poligonoEstable = useDebounce(poligono, 350);
+  const firmaPoligonoEntrada = JSON.stringify(poligono || null);
+  const poligonoMemo = useMemo(() => poligono || null, [firmaPoligonoEntrada]);
+  const poligonoEstable = useDebounce(poligonoMemo, 350);
   const clave = `${pruebaId || ""}|${item?.id || ""}|${JSON.stringify(bbox || [])}|${JSON.stringify(poligonoEstable || [])}|${firmaCandidatos}`;
 
   useEffect(() => {
@@ -2615,7 +2639,7 @@ function HerramientasRegion({item, bbox, poligono = null, pruebaId = null, onTex
   return html`<section class="herramientas-region herramientas-region-correccion" aria-label="Imagen y variantes de la selección">
     <div class="cabecera-recorte"><div><span class="sobrelinea">SELECCIÓN ACTIVA</span>
       <h3>Revisa la imagen y elige su orientación</h3></div></div>
-    <${VistaRecorteZona} item=${item} bbox=${bbox} grados=${giroVista} />
+    <${VistaRecorteZona} item=${item} bbox=${bbox} grados=${giroVista} poligono=${poligonoMemo} />
     <div class="acciones-tabla controles-giro-recorte"><button type="button" class="boton" onClick=${()=>girarBase(giroBase-90)}>↶ 90°</button>
       <strong class="angulo-giro-actual">${Math.abs(giroVista - Math.round(giroVista)) < .01 ? Math.round(giroVista) : giroVista.toFixed(1)}°</strong>
       <button type="button" class="boton" onClick=${()=>girarBase(giroBase+90)}>↷ 90°</button>
@@ -2734,8 +2758,14 @@ function HerramientasRegion({item, bbox, poligono = null, pruebaId = null, onTex
   </section>`;
 }
 
-function VistaRecorteZona({item, bbox, grados = 0}) {
+function VistaRecorteZona({item, bbox, grados = 0, poligono = null}) {
   const [zoom, setZoom] = useState(100);
+  // P55 · bbox y dimensiones están en el marco OCR (foto ya girada). La foto
+  // original sin girar sólo coincide con ese marco si no hubo giro manual.
+  const giroAplicado = Number(item?.resultado_ocr?.rotacion_manual_aplicada_grados || 0) % 360;
+  const vistaNoCoincide = !item.ruta_api_orientada && Math.abs(giroAplicado) >= .01;
+  const fuenteVista = item.ruta_api_orientada || item.ruta_api;
+  if (vistaNoCoincide) return html`<p class="mensaje-error">No se pudo preparar la vista girada de esta imagen; el recorte no se muestra para no enseñar otra zona. Reprocesa la imagen visible.</p>`;
   const [x,y,w,h] = bbox;
   const rad = Math.abs(Number(grados) || 0) * Math.PI / 180;
   const redondearVista = v => Math.round(v * 1000) / 1000;
@@ -2750,7 +2780,10 @@ function VistaRecorteZona({item, bbox, grados = 0}) {
       style=${{width:`${zoom}%`,maxWidth:"none",display:"block"}}>
       <g transform=${`translate(${ancho/2} ${alto/2}) rotate(${grados}) translate(${-w/2} ${-h/2})`}>
         <svg width=${w} height=${h} viewBox=${`${x} ${y} ${w} ${h}`} overflow="hidden">
-          <image href=${item.ruta_api_orientada || item.ruta_api} width=${dimensiones[0]} height=${dimensiones[1]} />
+          <image href=${fuenteVista} width=${dimensiones[0]} height=${dimensiones[1]} />
+          ${Array.isArray(poligono) && poligono.length === 4 && html`<polygon class="contorno-renglon"
+            points=${poligono.map(q => q.join(",")).join(" ")} fill="none" stroke="#1d6fd8"
+            stroke-width=${Math.max(1, Math.min(w, h) / 60)} vector-effect="non-scaling-stroke" />`}
         </svg>
       </g></svg></div>
   </div>`;
@@ -3338,6 +3371,10 @@ function PanelImagen({ titulo, item, vacio, onSelectText, onBulkDiscard, edicion
         ${(item.revision_sin_datos || item.estado_imagen === "revisada_sin_datos") && html`<div class="aviso"><strong>Imagen revisada sin datos de texto.</strong>
           <p>${item.revision_sin_datos?.motivo || "Sin motivo adicional."}</p>
           ${onMarkNoData && html`<button type="button" class="boton" onClick=${() => onMarkNoData(item, true)}>Sí tiene texto</button>`}
+        </div>`}
+        ${item.estado_imagen === "omitida_por_filtro_visual" && html`<div class="aviso aviso-filtro-visual" role="status">
+          <strong>${t("Esta foto no se analizó a fondo.")}</strong>
+          <p>${t("El filtro visual la encontró parecida a fotos que no dieron datos y la carpeta ya tenía lo que se busca en fotos. Si crees que tiene información, usa «Reprocesar imagen visible»: así se analiza completa.")}</p>
         </div>`}
         <div class="estado-rotacion">
           ${rotacionManualDefinida ? html`<span class="chip rotacion-manual">Rotación manual prioritaria: ${preferidaFirmada}°</span>`
@@ -4552,6 +4589,11 @@ function PanelVideosAirbag({ detalle, onSaved, bloqueado = false }) {
   </section>`;
 }
 
+// P55 · un campo consolidado puede ser número (semana 23, 2.2 ms) o fecha: el formulario manual
+// trabaja siempre con TEXTO. Antes, recortar un número tumbaba toda la interfaz.
+function textoCampoManual(valor) {
+  return valor === null || valor === undefined ? "" : String(valor);
+}
 function VistaDetalle({ nombre }) {
   const [ocultarVerificadas, setOcultarVerificadas] = useState(false);
   const [ocultarSinTexto, setOcultarSinTexto] = useState(false);
@@ -4618,7 +4660,7 @@ function VistaDetalle({ nombre }) {
     setModoEdicion(false);
     const primeraClave = Object.keys(detalle?.campos || {})[0] || "";
     setCampoManual(primeraClave);
-    setValorManual(detalle?.campos?.[primeraClave]?.valor || "");
+    setValorManual(textoCampoManual(detalle?.campos?.[primeraClave]?.valor));
   }, [detalle?.id]);
   const colores = (config && config.colores) || {};
   if (detalle === undefined || config === undefined) {
@@ -4743,6 +4785,32 @@ function VistaDetalle({ nombre }) {
     ${avisoNavegacion && html`<p role="alert">${avisoNavegacion}</p>`}
     ${!imagenesVisibles.length && html`<p>${imagenesDetalle.length ? "No hay imágenes que coincidan con los filtros actuales. Puedes volver a mostrarlas desde los botones de filtro." : "Esta carpeta no contiene imágenes."}</p>`}
   </nav>`;
+  // P55 · tras recargar el detalle (descartar, restaurar, editar zonas) el
+  // renglón elegido puede desaparecer. Antes el selector caía en silencio al
+  // primer renglón mientras «Texto correcto» conservaba el texto anterior.
+  // Ahora selector, texto y referencia persistida se actualizan juntos.
+  function resincronizarSeleccion(actualizado, imagenObjetivoId = imagenSeleccionada?.id) {
+    if (!actualizado || !imagenObjetivoId) return;
+    if (seleccionActualRef.current.imagenId && seleccionActualRef.current.imagenId !== imagenObjetivoId) return;
+    const imagen = (actualizado.imagenes?.length ? actualizado.imagenes
+      : [actualizado.etiqueta, actualizado.referencia].filter(Boolean)).find(i => i?.id === imagenObjetivoId);
+    const lista = unidadesOcr(imagen?.resultado_ocr || {});
+    const anterior = unidadSeleccionada;
+    const misma = anterior && lista.find(u => firmaUnidad(u) === firmaUnidad(anterior)
+      && u.tipo_unidad === anterior.tipo_unidad);
+    if (misma) {
+      // El renglón sigue existiendo: se conserva el borrador del usuario.
+      setUnidadId(misma.unidad_id);
+      seleccionActualRef.current = { imagenId: imagenObjetivoId, unidadId: misma.unidad_id };
+      return;
+    }
+    const nueva = (anterior?.bbox && lista.find(u => JSON.stringify(u.bbox || null) === JSON.stringify(anterior.bbox)))
+      || lista[0];
+    setUnidadId(nueva?.unidad_id || "");
+    seleccionActualRef.current = { imagenId: imagenObjetivoId, unidadId: nueva?.unidad_id || "" };
+    actualizarTextoCorrecto(textoVisible(nueva), true);
+    setEstrategiaOcrPendiente(null);
+  }
   function seleccionarUnidad(imagen, unidad) {
     if (imagen?.id !== imagenSeleccionada?.id && !permitirCambioImagen()) return;
     const candidatas = unidadesOcr(imagen?.resultado_ocr || {});
@@ -4834,9 +4902,10 @@ function VistaDetalle({ nombre }) {
         prueba_id: detalle.id, imagen_id: imagenSeleccionada.id,
         bbox: unidad.bbox, restaurar,
       });
-      setDetalle(await pedirJSON(`/api/pruebas/${encodeURIComponent(nombre)}`, undefined, { permitir404: false }));
+      const actualizado = await pedirJSON(`/api/pruebas/${encodeURIComponent(nombre)}`, undefined, { permitir404: false });
+      setDetalle(actualizado);
       setResultadoCorreccion({ok: true, resultado});
-      setUnidadId("");
+      resincronizarSeleccion(actualizado, imagenSeleccionada?.id);
     } catch (e) { setResultadoCorreccion({ok: false, mensaje: e.message}); }
     finally { setGuardandoCorreccion(false); }
   }
@@ -4994,6 +5063,25 @@ function VistaDetalle({ nombre }) {
       setResultadoCorreccion({ ok: false, mensaje: error.message });
     }
   }
+  // P55 · una orientación regional guardada se aplica por recorte («marco»).
+  // Olvidarla y reprocesar va en un solo paso para no dejar cajas y textos de
+  // la orientación anterior mezclados con la nueva.
+  async function olvidarOrientacionRegional(unidad) {
+    const marco = unidad?.marco_region;
+    if (!marco || !imagenSeleccionada?.id) return;
+    if (!window.confirm(t("Se olvidará la orientación guardada para este recorte y se reprocesará la imagen visible. ¿Continuar?"))) return;
+    setGuardandoCorreccion(true);
+    try {
+      await enviarJSON("/api/aprendizaje/orientacion-region", {
+        prueba_id: detalle.id, imagen_id: imagenSeleccionada.id, marco, grados: null,
+      });
+    } catch (error) {
+      setResultadoCorreccion({ ok: false, mensaje: error.message });
+      return;
+    } finally { setGuardandoCorreccion(false); }
+    actualizarTextoCorrecto(textoPersistidoRef.current, true);
+    await reprocesar(false, true);
+  }
   async function reprocesar(soloErrores = false, soloImagenVisible = false) {
     setResultadoCorreccion(null);
     try {
@@ -5032,11 +5120,11 @@ function VistaDetalle({ nombre }) {
   }
   async function guardarCampoManual(e) {
     e.preventDefault();
-    if (!campoManual || !valorManual.trim()) return;
+    if (!campoManual || !String(valorManual ?? "").trim()) return;
     try {
       const resultado = await enviarJSON(
         `/api/casos/${encodeURIComponent(detalle.id)}/campos/${encodeURIComponent(campoManual)}`,
-        { valor: valorManual.trim(), usuario: "dashboard",
+        { valor: String(valorManual ?? "").trim(), usuario: "dashboard",
           expected_revision: detalle?.revision_documento ?? null });
       setResultadoCorreccion({ ok: true, campoManual: true, resultado });
       setDetalle(await pedirJSON(`/api/pruebas/${encodeURIComponent(nombre)}`, undefined, { permitir404: false }));
@@ -5176,7 +5264,7 @@ function VistaDetalle({ nombre }) {
           <select class="campo" value=${campoManual} disabled=${revisionCompletada}
             onChange=${(e) => {
               setCampoManual(e.target.value);
-              setValorManual(detalle.campos?.[e.target.value]?.valor || "");
+              setValorManual(textoCampoManual(detalle.campos?.[e.target.value]?.valor));
             }}>
             ${Object.keys(detalle.campos || {}).map((clave) => html`
               <option key=${clave} value=${clave}>${clave}</option>`)}
@@ -5187,7 +5275,7 @@ function VistaDetalle({ nombre }) {
           <input class="campo" value=${valorManual} disabled=${revisionCompletada}
             onInput=${(e) => setValorManual(e.target.value)} />
         </label>
-        <button class="boton boton-primario" disabled=${revisionCompletada || !campoManual || !valorManual.trim()}>
+        <button class="boton boton-primario" disabled=${revisionCompletada || !campoManual || !String(valorManual ?? "").trim()}>
           Guardar valor y actualizar Excel
         </button>
       </form>
@@ -5260,7 +5348,11 @@ function VistaDetalle({ nombre }) {
         visorRegion=${html`<${SelectorRegion} key=${`${imagenSeleccionada.id}-${revisionEditor}`} item=${imagenSeleccionada} valor=${region} onChange=${setRegion}
           anguloSeleccion=${anguloRegion} onAnguloSeleccion=${setAnguloRegion} poligonoSeleccionado=${poligonoRegion} onPoligonoSeleccion=${setPoligonoRegion} permitirRotarSeleccion=${true}
           textoRegion=${textoRegion} onTextoRegion=${setTextoRegion}
-          pruebaId=${detalle.id} onZonaActualizada=${async () => setDetalle(await pedirJSON(`/api/pruebas/${encodeURIComponent(nombre)}`, undefined, { permitir404: false }))}
+          pruebaId=${detalle.id} onZonaActualizada=${async () => {
+            const actualizado = await pedirJSON(`/api/pruebas/${encodeURIComponent(nombre)}`, undefined, { permitir404: false });
+            setDetalle(actualizado);
+            resincronizarSeleccion(actualizado, imagenSeleccionada?.id);
+          }}
           onSelectText=${(unidad) => seleccionarUnidad(imagenSeleccionada, unidad)}
           correccionAbierta=${mostrarCorreccion} onSeleccionarRegion=${cerrarCorreccionActiva}
           panelCorreccion=${html`<div>
@@ -5284,9 +5376,18 @@ function VistaDetalle({ nombre }) {
             <p class="sobrelinea">BLOQUE EXACTO QUE SE GUARDARÁ</p>
             <${HerramientasRegion}
               key=${`${imagenSeleccionada.id}-${unidadSeleccionada.tipo_unidad}-${unidadSeleccionada.bbox.join(",")}`} item=${imagenSeleccionada}
-              bbox=${unidadSeleccionada.bbox} pruebaId=${detalle.id} onTexto=${actualizarTextoCorrecto}
+              bbox=${unidadSeleccionada.bbox} poligono=${poligonoRenglonImagen(unidadSeleccionada, ocrSeleccionado.dimensiones)}
+              pruebaId=${detalle.id} onTexto=${actualizarTextoCorrecto}
               onEstrategia=${setEstrategiaOcrPendiente} />
           </div>`}
+          ${unidadSeleccionada?.marco_region && ocrSeleccionado?.orientaciones_regionales_usadas?.[unidadSeleccionada.marco_region] != null && html`
+            <div class=${`acciones-revision ${unidadSeleccionada.orientacion_region_dudosa ? "aviso" : ""}`} role="status">
+              <span>${unidadSeleccionada.orientacion_region_dudosa
+                ? t("La orientación guardada para este recorte produce una lectura dudosa.")
+                : t("Este recorte usa una orientación guardada")} (${ocrSeleccionado.orientaciones_regionales_usadas[unidadSeleccionada.marco_region]}°).</span>
+              <button type="button" class="boton" disabled=${guardandoCorreccion}
+                onClick=${() => olvidarOrientacionRegional(unidadSeleccionada)}>Olvidar orientación guardada y reprocesar</button>
+            </div>`}
           <label>Imagen
             <select class="campo" value=${imagenSeleccionada?.id || ""}
               onChange=${(e) => cambiarImagen(e.target.value)}>

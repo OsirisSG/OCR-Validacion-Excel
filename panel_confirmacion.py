@@ -63,19 +63,110 @@ def _para_cliente(dudas: list[dict]) -> list[dict]:
                 dato = {"foto": ev.get("foto", ""), "fuente": ev.get("fuente", ""),
                         "texto": ev.get("texto", ""), "con_caja": bool(ev.get("caja"))}
                 if ev.get("ruta") and Path(ev["ruta"]).is_file():
-                    dato["token"] = _token(ev["ruta"], ev.get("caja"), ev.get("giro"))
+                    dato["token"] = _token(ev["ruta"], ev.get("caja"), ev.get("giro"), ev.get("campo"))
                     FOTOS[dato["token"]] = {"ruta": ev["ruta"], "caja": ev.get("caja"),
-                                            "giro": ev.get("giro") or 0}
+                                            "giro": ev.get("giro") or 0, "campo": ev.get("campo") or "",
+                                            "anclas": list(ev.get("anclas") or [])}
+                    dato["anclas"] = len(ev.get("anclas") or [])
                 if ev.get("recorte") and Path(ev["recorte"]).is_file():
                     dato["token_recorte"] = _token(ev["recorte"])
                     FOTOS[dato["token_recorte"]] = {"ruta": ev["recorte"], "caja": None, "giro": 0}
                 fotos.append(dato)
             opciones.append({**{k: v for k, v in opcion.items() if k != "evidencia"}, "fotos": fotos})
-        salida.append({**duda, "opciones": opciones})
+        # P55 · fotos DONDE BUSCAR (dudas sin ninguna foto propia): misma lista cerrada por token
+        sugeridas = []
+        for ev in duda.get("fotos_sugeridas") or []:
+            if ev.get("ruta") and Path(ev["ruta"]).is_file():
+                token = _token(ev["ruta"], None, ev.get("giro"), ev.get("campo"))
+                FOTOS[token] = {"ruta": ev["ruta"], "caja": None, "giro": ev.get("giro") or 0,
+                                "campo": ev.get("campo") or "", "anclas": list(ev.get("anclas") or [])}
+                sugeridas.append({"foto": ev.get("foto", ""), "fuente": ev.get("fuente", "dónde buscar"),
+                                  "texto": "", "con_caja": False, "token": token})
+        salida.append({**{k: v for k, v in duda.items() if k != "fotos_sugeridas"},
+                       "opciones": opciones, "sugeridas": sugeridas})
     return salida
 
 
-def _dibujar(dato: dict, tam: str) -> bytes:
+# P55 · anclas VISUALES por campo (guía de posición de códigos): qué ancla dice «aquí está el dato».
+ANCLAS_VISUALES_POR_CAMPO = {
+    "dashboard_date": {"pestana_azul"},
+    "dashboard_engineering_level": {"estampa_color"},
+    "dashboard_part_number": {"codigo_cuadrado"},
+    "dashboard_serial_number": {"codigo_cuadrado"},
+    "module_serial_number": {"codigo_cuadrado"},
+    "module_part_number": {"codigo_cuadrado"},
+    "module_date": {"codigo_cuadrado"},
+    "engineering_level": {"estampa_amarilla"},
+}
+NOMBRE_ANCLA = {"pestana_azul": "pestaña azul", "estampa_color": "estampa", "codigo_cuadrado": "DataMatrix",
+                "estampa_amarilla": "estampa amarilla"}
+AZUL, NARANJA = (235, 160, 30), (0, 140, 255)          # BGR
+
+
+def _anclas_visuales(imagen, campo: str) -> list[dict]:
+    """Anclas de color/forma del campo en la imagen ya reducida (sin OCR). Nunca lanza."""
+    buscadas = ANCLAS_VISUALES_POR_CAMPO.get(campo or "", set())
+    if not buscadas:
+        return []
+    salida = []
+    try:
+        if buscadas - {"estampa_amarilla"}:
+            from utilidades import tablero_anclas
+            for ancla in tablero_anclas.detectar(imagen):
+                if ancla.tipo in buscadas:
+                    salida.append({"caja": list(ancla.caja), "texto": NOMBRE_ANCLA.get(ancla.tipo, ancla.tipo)})
+        if "estampa_amarilla" in buscadas:
+            from utilidades.codigos_modulo import recortes_amarillos
+            for estampa in recortes_amarillos(imagen)[:3]:
+                if all(k in estampa for k in ("x", "y", "w", "h")) and _es_estampa_redonda(
+                        imagen, [int(estampa[k]) for k in ("x", "y", "w", "h")]):
+                    salida.append({"caja": [int(estampa[k]) for k in ("x", "y", "w", "h")],
+                                   "texto": "estampa amarilla"})
+    except Exception:                                   # noqa: BLE001
+        return []
+    return salida[:2]
+
+
+def _es_estampa_redonda(imagen, caja) -> bool:
+    """P55 · la estampa del nivel es una pegatina REDONDA y llena. Un conector amarillo (rectangular,
+    con tapa naranja) o una mancha de pintura no lo son: circularidad, relleno y proporción."""
+    import cv2
+    import numpy as np
+    x, y, w, h = caja
+    if w < 8 or h < 8 or not (0.7 <= w / h <= 1.4):
+        return False
+    recorte = imagen[max(0, y):y + h, max(0, x):x + w]
+    if not recorte.size:
+        return False
+    mascara = cv2.inRange(cv2.cvtColor(recorte, cv2.COLOR_BGR2HSV), (16, 70, 70), (38, 255, 255))
+    contornos, _ = cv2.findContours(mascara, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contornos:
+        return False
+    contorno = max(contornos, key=cv2.contourArea)
+    area, perimetro = cv2.contourArea(contorno), cv2.arcLength(contorno, True)
+    if perimetro <= 0:
+        return False
+    circularidad = 4 * np.pi * area / (perimetro ** 2)
+    relleno = area / float(w * h)
+    return circularidad >= 0.72 and 0.6 <= relleno <= 0.9
+
+
+def _rotulo(imagen, texto: str, x: int, y: int, color) -> None:
+    import cv2
+    escala = max(0.45, min(1.0, imagen.shape[1] / 1600))
+    (ancho, alto), _ = cv2.getTextSize(texto, cv2.FONT_HERSHEY_SIMPLEX, escala, 1)
+    y = max(alto + 6, y)
+    cv2.rectangle(imagen, (x, y - alto - 6), (x + ancho + 8, y), color, -1)
+    cv2.putText(imagen, texto, (x + 4, y - 4), cv2.FONT_HERSHEY_SIMPLEX, escala, (255, 255, 255), 1, cv2.LINE_AA)
+
+
+def _dibujar(dato: dict, tam: str, con_anclas: bool = True) -> bytes:
+    """Foto de la evidencia con la PROPUESTA (naranja) y sus ANCLAS (azul).
+
+    Las cajas vienen en el marco del OCR (foto decodificada y girada `giro`). Se reduce primero
+    (las anclas visuales se buscan en la foto reducida: rápido) y en la miniatura se enfoca la
+    propuesta o, si no hay, las anclas.
+    """
     import cv2
     import numpy as np
     imagen = cv2.imdecode(np.fromfile(dato["ruta"], dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -85,31 +176,50 @@ def _dibujar(dato: dict, tam: str) -> bytes:
         from ocr_engine import rotar_imagen_libre       # mismo giro que usó el OCR
         imagen = rotar_imagen_libre(imagen, float(dato["giro"]))
     alto, ancho = imagen.shape[:2]
+
+    def valida(caja):
+        return (caja and len(caja) == 4 and caja[0] < ancho and caja[1] < alto
+                and caja[0] + caja[2] > 0 and caja[1] + caja[3] > 0)
     caja = [int(v) for v in dato["caja"]] if dato.get("caja") else None
-    if caja and (caja[0] >= ancho or caja[1] >= alto or caja[0] + caja[2] <= 0 or caja[1] + caja[3] <= 0):
-        caja = None                                     # la caja no cae en esta foto: sin recuadro
-    x0, y0 = 0, 0
-    if caja and tam == "mini":                          # la miniatura enfoca el área leída
-        x, y, w, h = caja
-        cx, cy = x + w / 2, y + h / 2
-        lado = max(w, h) * 1.6 + 60
-        x0, y0 = int(max(0, cx - lado)), int(max(0, cy - lado * 0.75))
-        x1, y1 = int(min(ancho, cx + lado)), int(min(alto, cy + lado * 0.75))
-        if x1 > x0 and y1 > y0:
-            imagen = imagen[y0:y1, x0:x1]
-        else:
-            x0, y0 = 0, 0
-    limite = 1600 if tam == "grande" else 260
-    factor = min(1.0, limite / max(imagen.shape[:2]))
+    caja = caja if valida(caja) else None               # la caja no cae en esta foto: sin recuadro
+    factor = min(1.0, 1600 / max(alto, ancho))
     if factor < 1:
         imagen = cv2.resize(imagen, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
-    if caja:                                            # el recuadro se dibuja ya a escala
-        x, y, w, h = caja
-        grosor = 2 if tam == "mini" else 3
+    escalar = lambda c: [int(round(v * factor)) for v in c]
+    anclas = [{"caja": escalar(a["caja"]), "texto": a.get("texto", "ancla")}
+              for a in dato.get("anclas") or [] if valida(a.get("caja"))] if con_anclas else []
+    if con_anclas:
+        anclas += _anclas_visuales(imagen, dato.get("campo", ""))
+    caja = escalar(caja) if caja else None
+    dx = dy = 0
+    f = 1.0
+    if tam == "mini":                                   # la miniatura enfoca lo marcado
+        foco = caja or (anclas[0]["caja"] if anclas else None)
+        if foco:
+            x, y, w, h = foco
+            cx, cy = x + w / 2, y + h / 2
+            lado = max(w, h) * 1.6 + 60
+            x0, y0 = int(max(0, cx - lado)), int(max(0, cy - lado * 0.75))
+            x1, y1 = int(min(imagen.shape[1], cx + lado)), int(min(imagen.shape[0], cy + lado * 0.75))
+            if x1 > x0 and y1 > y0:
+                imagen, dx, dy = imagen[y0:y1, x0:x1], x0, y0
+        f = min(1.0, 260 / max(imagen.shape[:2]))
+        if f < 1:
+            imagen = cv2.resize(imagen, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    # se dibuja AL FINAL, ya a escala: el color no se mezcla al reducir
+    final = lambda c: (int((c[0] - dx) * f), int((c[1] - dy) * f), int(c[2] * f), int(c[3] * f))
+    grosor = 2 if tam == "mini" else 3
+    for ancla in anclas[:4]:
+        x, y, w, h = final(ancla["caja"])
+        cv2.rectangle(imagen, (x - 4, y - 4), (x + w + 4, y + h + 4), AZUL, grosor)
+        if tam != "mini":
+            _rotulo(imagen, f"ANCLA: {ancla['texto']}", x - 4, y - 8, AZUL)
+    if caja:
+        x, y, w, h = final(caja)
         m = 3 + grosor
-        p0 = (int((x - x0) * factor) - m, int((y - y0) * factor) - m)
-        p1 = (int((x - x0 + w) * factor) + m, int((y - y0 + h) * factor) + m)
-        cv2.rectangle(imagen, p0, p1, (0, 140, 255), grosor)
+        cv2.rectangle(imagen, (x - m, y - m), (x + w + m, y + h + m), NARANJA, grosor)
+        if tam != "mini":
+            _rotulo(imagen, "PROPUESTA", x - m, y - m - 6, NARANJA)
     ok, datos = cv2.imencode(".jpg", imagen, [cv2.IMWRITE_JPEG_QUALITY, 88])
     if not ok:
         raise HTTPException(500, "no se pudo preparar la imagen")
@@ -117,16 +227,16 @@ def _dibujar(dato: dict, tam: str) -> bytes:
 
 
 @app.get("/api/foto/{token}")
-def api_foto(token: str, tam: str = "mini"):
+def api_foto(token: str, tam: str = "mini", anclas: int = 1):
     from fastapi.responses import Response
     dato = FOTOS.get(token)
     if dato is None:
         raise HTTPException(404, "foto no disponible")
-    clave = (token, tam)
+    clave = (token, tam, bool(anclas))
     if clave not in _CACHE_FOTOS:
         if len(_CACHE_FOTOS) > 400:
             _CACHE_FOTOS.clear()
-        _CACHE_FOTOS[clave] = _dibujar(dato, "grande" if tam == "grande" else "mini")
+        _CACHE_FOTOS[clave] = _dibujar(dato, "grande" if tam == "grande" else "mini", con_anclas=bool(anclas))
     return Response(_CACHE_FOTOS[clave], media_type="image/jpeg",
                     headers={"Cache-Control": "private, max-age=3600"})
 
@@ -414,6 +524,7 @@ PAGINA = """<!doctype html>
  .conf span i{display:block;height:100%;background:var(--acento);transform-origin:left;transform:scaleX(var(--c,0));
               transition:transform .7s var(--entra)}
  .minis{display:flex;gap:6px;align-items:center}
+ .sugeridas{margin:10px 0 4px;display:grid;gap:6px}
  .minis img{height:56px;width:auto;max-width:96px;object-fit:cover;border-radius:8px;border:1px solid var(--borde);
             cursor:zoom-in;background:var(--sup2);transition:transform .2s var(--rebote)}
  .minis img:hover,.minis img:focus-visible{transform:scale(1.06)}
@@ -547,7 +658,7 @@ PAGINA = """<!doctype html>
   </div>
   <div id="lotes"></div>
   <div id="lista" aria-live="polite"></div>
-  <p class="atajos">Atajos: <kbd>J</kbd>/<kbd>K</kbd> siguiente y anterior · <kbd>1</kbd>–<kbd>9</kbd> elegir opción · <kbd>Enter</kbd> usar la recomendada · <kbd>O</kbd> otro texto · <kbd>R</kbd> girar la foto · <kbd>/</kbd> buscar · <kbd>Esc</kbd> cerrar foto</p>
+  <p class="atajos">Atajos: <kbd>J</kbd>/<kbd>K</kbd> siguiente y anterior · <kbd>1</kbd>–<kbd>9</kbd> elegir opción · <kbd>Enter</kbd> usar la recomendada · <kbd>O</kbd> otro texto · <kbd>R</kbd> girar la foto · <kbd>A</kbd> anclas · <kbd>/</kbd> buscar · <kbd>Esc</kbd> cerrar foto</p>
 </main>
 <div id="visor" role="dialog" aria-label="Foto de la evidencia">
   <div class="herr" id="visor-herr">
@@ -586,14 +697,30 @@ function aplicarGiro(img, grados, zoom = 1, dx = 0, dy = 0) {
   const cabe = tumbada ? Math.min(1, caja.width / h, caja.height / w) : 1;
   img.style.transform = `translate(${dx}px, ${dy}px) rotate(${grados}deg) scale(${(cabe * zoom).toFixed(3)})`;
 }
+// P55 · las anclas se pueden ocultar (estorban al leer): se recuerda en este navegador
+let verAnclas = true; try { verAnclas = localStorage.getItem('dudas_anclas') !== '0'; } catch (e) {}
+const qa = () => verAnclas ? '' : 'anclas=0&';
+function alternarAnclas() {
+  verAnclas = !verAnclas; try { localStorage.setItem('dudas_anclas', verAnclas ? '1' : '0'); } catch (e) {}
+  pintarLista();
+}
 function fotosDe(d) {
   const vistas = [];
   d.opciones.forEach(o => (o.fotos || []).forEach(f => { const tok = f.token || f.token_recorte;
     if (tok && !vistas.some(v => v.tok === tok)) vistas.push({tok, foto: f.foto, fuente: f.fuente, texto: f.texto, con_caja: f.con_caja}); }));
+  // P55 · sin foto propia en ninguna opción: las fotos del caso donde buscar el dato
+  (d.sugeridas || []).forEach(f => { if (f.token && !vistas.some(v => v.tok === f.token))
+    vistas.push({tok: f.token, foto: f.foto, fuente: f.fuente, texto: '', con_caja: true, sugerida: true}); });
   return vistas;
 }
+function minisSugeridas(d) {
+  const fotos = d.sugeridas || [];
+  if (!fotos.length) return '';
+  return `<div class="sugeridas"><span class="resp">Fotos donde buscar (no hay lectura con foto para este dato):</span>
+    <div class="minis">${fotos.map(f => `<img loading="lazy" tabindex="0" role="button" src="/api/foto/${esc(f.token)}?${qa()}tam=mini" data-grande="${esc(f.token)}" data-pie="${esc(pieDe(d, f))}" alt="Foto ${esc(f.foto)}: ver" title="${esc(f.foto)}">`).join('')}</div></div>`;
+}
 function pieDe(d, f) {
-  return `${d.pieza ? d.pieza + ' · ' : ''}${f.foto} · ${f.fuente}${f.texto ? ' · leído: «' + f.texto + '»' : ''}${f.con_caja ? '' : ' · (sin recuadro: no se encontró la posición exacta)'}`;
+  return `${d.pieza ? d.pieza + ' · ' : ''}${f.foto} · ${f.fuente}${f.texto ? ' · leído: «' + f.texto + '»' : ''}${f.con_caja ? '' : ' · (sin recuadro: no se encontró la posición exacta)'} · naranja = propuesta, azul = ancla`;
 }
 (function volver() {      // enlace de regreso al dashboard: sólo se acepta una dirección de este equipo
   let destino = ''; try { destino = new URLSearchParams(location.search).get('volver') || ''; } catch (e) {}
@@ -763,12 +890,13 @@ function pintarLista() {
     const fotos = guiada ? fotosDe(d) : [];
     const activa = fotos.find(f => f.tok === fotoActiva[d.id]) || fotos[0];
     const panelFoto = !guiada ? '' : activa ? `<figure style="margin:0">
-        <div class="lienzo"><img id="foto-grande" src="/api/foto/${esc(activa.tok)}?tam=grande" data-grande="${esc(activa.tok)}"
+        <div class="lienzo"><img id="foto-grande" src="/api/foto/${esc(activa.tok)}?${qa()}tam=grande" data-grande="${esc(activa.tok)}"
           data-pie="${esc(pieDe(d, activa))}" alt="Foto ${esc(activa.foto)}" tabindex="0" role="button" draggable="false"></div>
         <figcaption class="barra-foto">
           <button class="ico" id="f-izq" aria-label="Girar la foto a la izquierda" title="Girar a la izquierda (Mayús + R)">${ICO_IZQ}</button>
           <button class="ico" id="f-der" aria-label="Girar la foto a la derecha" title="Girar a la derecha (R)">${ICO_DER}</button>
           <button class="ico" id="f-amp" aria-label="Ampliar la foto" title="Ampliar">${ICO_AMP}</button>
+          <button class="btn chico" id="f-anclas" aria-pressed="${verAnclas}" title="Mostrar u ocultar los recuadros azules de las anclas (tecla A)">${verAnclas ? 'Ocultar anclas' : 'Mostrar anclas'}</button>
           <span class="leyenda">${esc(activa.foto)}${activa.texto ? ' · leído: «' + esc(activa.texto) + '»' : ''}${fotos.length > 1 ? ` · ${fotos.length} fotos: pulsa una miniatura para verla aquí` : ''}</span>
         </figcaption></figure>` : '';
     const cuerpoIni = guiada ? `<div class="cuerpo ${activa ? '' : 'sin-foto'}">${panelFoto}<div>` : '';
@@ -779,7 +907,7 @@ function pintarLista() {
         ${sel ? '<span class="listo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>elegida</span>' : ''}</h2>
       <div class="pieza">Pieza: <b>${esc(d.pieza || 'sin identificar')}</b> · <span class="mono">${esc(d.campo)}</span>${d.columna ? ` · columna ${esc(d.columna)}` : ''}</div>
       <div class="detalle">${esc(d.detalle)}</div>
-      ${cuerpoIni}${donde}${descartadas}
+      ${cuerpoIni}${donde}${descartadas}${minisSugeridas(d)}
       <div class="ops">${opciones}</div>${propio}${otro}${cuerpoFin}
     </section>`;
   }).join('');
@@ -801,6 +929,7 @@ function pintarLista() {
     grande.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); abrirVisor(grande); } };
     $('f-izq').onclick = () => girarGrande(-90); $('f-der').onclick = () => girarGrande(90);
     $('f-amp').onclick = () => abrirVisor(grande);
+    $('f-anclas').onclick = alternarAnclas;
   }
   if (guiada) {
     const ant = $('g-ant'), sig = $('g-sig');
@@ -835,7 +964,7 @@ function miniaturas(o, d) {
     const tok = f.token_recorte || f.token;
     if (!tok) return `<span class="sinfoto" title="${esc(f.foto)}">${esc(f.fuente)}</span>`;
     const pie = pieDe(d, f);
-    return `<img loading="lazy" tabindex="0" role="button" src="/api/foto/${esc(tok)}?tam=mini" data-grande="${esc(f.token || tok)}" data-pie="${esc(pie)}" alt="Foto ${esc(f.foto)}: ampliar" title="${esc(f.foto)}">`;
+    return `<img loading="lazy" tabindex="0" role="button" src="/api/foto/${esc(tok)}?${qa()}tam=mini" data-grande="${esc(f.token || tok)}" data-pie="${esc(pie)}" alt="Foto ${esc(f.foto)}: ampliar" title="${esc(f.foto)}">`;
   }).join('')}</div>`;
 }
 
@@ -844,7 +973,7 @@ const pintarVisor = () => aplicarGiro($('visor-img'), giros[V.tok] || 0, V.zoom,
 function abrirVisor(img) {
   V.tok = img.dataset.grande; V.zoom = 1; V.x = 0; V.y = 0;
   const v = $('visor-img'); v.style.transform = ''; v.onload = pintarVisor;
-  v.src = `/api/foto/${V.tok}?tam=grande`;
+  v.src = `/api/foto/${V.tok}?${qa()}tam=grande`;
   $('visor-pie').textContent = img.dataset.pie;
   $('visor').classList.add('abierto');
   if (v.complete) pintarVisor();
@@ -941,6 +1070,7 @@ document.addEventListener('keydown', e => {
     e.preventDefault(); const paso = (k === 'j' || k === 'arrowright') ? 1 : -1;
     if (guiada) irA(foco + paso); else marcarFoco(foco + paso); return; }
   if (k === 'r' && guiada) { girarGrande(e.shiftKey ? -90 : 90); return; }
+  if (k === 'a' && guiada) { e.preventDefault(); alternarAnclas(); return; }
   const tarjeta = guiada ? $('lista').querySelector('.duda') : $('lista').querySelectorAll('.duda')[foco];
   if (!tarjeta) return;
   if (k === 'o') { const enlace = tarjeta.querySelector('.otro-link'); if (enlace) { e.preventDefault(); enlace.click(); } return; }

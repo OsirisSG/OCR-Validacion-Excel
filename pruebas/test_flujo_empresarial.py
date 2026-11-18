@@ -229,9 +229,19 @@ def test_imagen_con_caja_recorta_amplia_y_reconoce(monkeypatch, tmp_path):
     assert salida["estado_imagen"] == "procesada_con_texto"
     assert salida["numero_regiones"] == 1
     assert salida["zoom_aplicado"] > 1
-    # El OCR regional compara 0/90/180/270 para conservar alternativas y
-    # confianza por orientación en el dashboard. Por eso una región legible
-    # ejecuta cuatro lecturas base (salvo que exista una orientación forzada).
+    # P55 · en la corrida, una caja claramente horizontal (100×20) sólo se lee a 0°/180°
+    # y, si 0° ya da una lectura clara, no se lee 180°. El dashboard no usa estas
+    # alternativas guardadas: al editar un bloque pide las cuatro al momento
+    # (`_leer_variantes_caja_exacta`, sin poda).
+    assert motor.reconocimientos <= 2
+    assert {c["grados"] for c in salida["recortes"][0]["candidatos_orientacion"]} <= {0, 180}
+    assert salida["recortes"][0]["orientaciones_probadas"] == [0, 180]
+
+    # Modo exhaustivo (configurable): compara 0/90/180/270 como antes de P55.
+    motor = _MotorFalso([{"bbox": (40, 50, 100, 20), "poligono": None}])
+    monkeypatch.setattr(ocr_engine, "obtener_motor", lambda config=None: (motor, config["fase1"]))
+    config["ocr"].update(orientacion_por_forma=False, salida_temprana_orientacion=False)
+    salida = ocr_engine.extraer_texto_empresarial(str(ruta), config)
     assert motor.reconocimientos == 4
     assert {c["grados"] for c in salida["recortes"][0]["candidatos_orientacion"]} == {0, 90, 180, 270}
 

@@ -120,6 +120,34 @@ def _publicar(fila: dict, clave: str, valor, regla: str, motivo: str, informe: l
                     "valor": valor, "regla": regla})
 
 
+# P55 · regla del usuario (17/11): PROTOTIPO ⇔ aparece un ##K (estampa amarilla o texto con plumón
+# rojo sobre la etiqueta amarilla del módulo). Sin ##K es de SERIE (##S). Los niveles del TABLERO
+# terminan en S (03S), así que un ##K nunca es del tablero; aun así se ignoran las fotos que muestran
+# anclas del tablero para no mezclar piezas.
+NIVEL_K = re.compile(r"(?<![A-Z0-9])(\d{2})\s?K(?![A-Z0-9])")
+ANCLAS_DE_TABLERO = re.compile(r"2GJ\s*\.?\s*857|3KVJ|N\s*/\s*P\s*[:.]|INT\s*316", re.I)
+ANCLAS_DE_MODULO = re.compile(r"2GJ\s*\.?\s*880|ZRZ|65153\d{4}|AIRBAG\s*MOD|PROTOTYP|AQW|X\s*6515|\b\d{2}\.\d{2}\.\d{2}\b", re.I)
+
+
+def niveles_k_en_fotos(fila: dict) -> list[tuple[str, str]]:
+    """[(##K, foto)] leídos por el OCR general en fotos del módulo (estampa / plumón rojo)."""
+    salida = []
+    for t in fila.get("trazabilidad") or []:
+        texto = str(t.get("texto_crudo") or "").upper()
+        if not ANCLAS_DE_MODULO.search(texto) or ANCLAS_DE_TABLERO.search(texto):
+            continue
+        for m in NIVEL_K.finditer(texto):
+            salida.append((f"{m.group(1)}K", f"texto:{t.get('ruta_relativa') or t.get('ruta_absoluta') or ''}"))
+    return salida
+
+
+def nivel_impreso_zrz(fila: dict) -> str | None:
+    """El ##S impreso tras «ZRZ» en la etiqueta del módulo del caso (el más leído)."""
+    votos = Counter(str(c.get("valor_normalizado")).upper() for c in fila.get("candidatos") or []
+                    if c.get("clave") == "_nivel_texto_zrz" and re.fullmatch(r"\d{2}S", str(c.get("valor_normalizado") or "").upper()))
+    return votos.most_common(1)[0][0] if votos else None
+
+
 def tipo_pieza(fila: dict) -> str | None:
     """«prototipo» / «serie» según la ETIQUETA DEL MÓDULO leída (regla del usuario: ##K / ##S).
 
@@ -130,6 +158,8 @@ def tipo_pieza(fila: dict) -> str | None:
     lecturas = (fila.get("etiqueta_modulo") or {}).get("lecturas") or []
     estampas = [str(l.get("estampa") or "").upper() for l in lecturas if l.get("estampa")]
     if any(l.get("prototipo") for l in lecturas) or any(e.endswith("K") for e in estampas):
+        return "prototipo"
+    if niveles_k_en_fotos(fila):                       # P55 · ##K en estampa o plumón rojo
         return "prototipo"
     if textos_prototipo_modulo(fila):
         return "prototipo"
@@ -170,7 +200,7 @@ def _estampas(fila: dict) -> list[tuple[str, str]]:
     return salida
 
 
-def _protocolo_nivel_modulo(resultados: list[dict], informe: list) -> None:
+def _protocolo_nivel_modulo(resultados: list[dict], informe: list, nivel_partida: str = "proponer") -> None:
     sin_estampa_serie = []
     for fila in resultados:
         fila["tipo_pieza"] = tipo_pieza(fila)
@@ -180,9 +210,18 @@ def _protocolo_nivel_modulo(resultados: list[dict], informe: list) -> None:
         estampas = [(v, f) for v, f in _estampas(fila) if re.fullmatch(r"\d{2}[SK]", v) and sufijo_valido(v, tipo)]
         if tipo == "prototipo":
             # el OCR genérico también lee la estampa («OGL | 66K | … | PROTOTYPE | 2GJ 880 204 J»)
-            for i, texto in enumerate(textos_prototipo_modulo(fila)):
-                for m in re.finditer(r"(?<![A-Z0-9])(\d{2}K)(?![A-Z0-9])", texto.upper()):
-                    estampas.append((m.group(1), f"texto_generico_{i}"))
+            # P55 · y el ##K escrito con plumón rojo sobre la etiqueta amarilla del módulo. Cada foto
+            # cuenta UNA vez (antes una misma foto podía sumar dos «lecturas» y publicarse sola).
+            textos_proto = set(textos_prototipo_modulo(fila))
+            por_foto = {}
+            for t in fila.get("trazabilidad") or []:
+                texto = str(t.get("texto_crudo") or "")
+                if texto in textos_proto:
+                    for m in re.finditer(r"(?<![A-Z0-9])(\d{2}K)(?![A-Z0-9])", texto.upper()):
+                        por_foto.setdefault((m.group(1), f"texto:{t.get('ruta_relativa') or t.get('ruta_absoluta') or ''}"), None)
+            for clave in niveles_k_en_fotos(fila):
+                por_foto.setdefault(clave, None)
+            estampas += list(por_foto)
         valores = {v for v, _ in estampas}
         fotos = {f for _, f in estampas}
         campo = fila.setdefault("campos", {}).setdefault("engineering_level", {})
@@ -202,11 +241,33 @@ def _protocolo_nivel_modulo(resultados: list[dict], informe: list) -> None:
                                       f"{tipo} ({'##K' if tipo == 'prototipo' else '##S'})")
         if tipo == "serie" and not estampas:
             sin_estampa_serie.append(fila)
+    # P55 · regla del usuario: sin ##K la pieza es de serie y su nivel ##S está en la etiqueta del
+    # módulo («ZRZ 02S»). El Book corregido de la muestra dice 01S en esos casos: hasta que el usuario
+    # confirme cuál manda, va como PROPUESTA (impreso tras ZRZ ★, 01S como alternativa).
+    zrz_lote = Counter(n for f in resultados if (n := nivel_impreso_zrz(f)))
+    for fila in sin_estampa_serie:
+        impreso = nivel_impreso_zrz(fila) or (zrz_lote.most_common(1)[0][0] if zrz_lote else None)
+        if impreso and nivel_partida != "publicar":
+            campo = fila.setdefault("campos", {}).setdefault("engineering_level", {})
+            campo["propuesta_lote"] = {
+                "valor": impreso, "regla": "nivel_serie_impreso_tras_zrz",
+                "motivo": (f"etiqueta de serie (ningún ##K en estampa ni plumón): nivel impreso tras «ZRZ» "
+                           f"= {impreso}" + ("" if nivel_impreso_zrz(fila) else " (leído en otros casos de la corrida)")),
+                "alternativas": [{"valor": "01S", "motivo": "nivel de partida 01S (regla de codigos_modulo; "
+                                                             "es el que trae el Book de la muestra)"}]}
     if len(sin_estampa_serie) >= 3:
+        motivo = (f"etiqueta de serie sin estampa amarilla leída; {len(sin_estampa_serie)} casos de la "
+                  "corrida en la misma situación (nivel de partida 01S, regla de codigos_modulo)")
         for fila in sin_estampa_serie:
-            _publicar(fila, "engineering_level", "01S", "nivel_de_partida_sin_estampa",
-                      f"etiqueta de serie sin estampa amarilla; {len(sin_estampa_serie)} casos de la "
-                      "corrida en la misma situación (nivel de partida 01S, regla de codigos_modulo)", informe)
+            if nivel_partida == "publicar":
+                _publicar(fila, "engineering_level", "01S", "nivel_de_partida_sin_estampa", motivo, informe)
+            elif "propuesta_lote" not in (fila.get("campos") or {}).get("engineering_level", {}):
+                # P55 · es una SUPOSICIÓN («no vi estampa ni PROTOTYPE → serie»): en la corrida real
+                # del 17/11 acertó 5 de 6 y publicó 01S en 232561, que es 66K. Va al panel de dudas
+                # como opción recomendada (un clic con «Aceptar de una vez»), no al Excel.
+                campo = fila.setdefault("campos", {}).setdefault("engineering_level", {})
+                campo["propuesta_lote"] = {"valor": "01S", "regla": "nivel_de_partida_sin_estampa",
+                                           "motivo": motivo + "; sin lectura de la estampa: confírmalo"}
 
 
 def _protocolo_lote(resultados: list[dict], clave: str, grupo: str, informe: list, regla: str,
@@ -341,13 +402,16 @@ def _proveedor_unanime(resultados: list[dict], informe: list, minimo: int = 5) -
 
 DIGITO = str.maketrans({"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "|": "1", "S": "5",
                         "B": "8", "Z": "2", "G": "6", "T": "7"})
-SERIE_MODULO = re.compile(r"(?<![0-9A-Z])(\d{3}) ?(ZRZ) ?([0-9OQDILSBZGT|]{7}) ?([0-9A-Z$%/+.\-])(?![0-9A-Z])")
+# P55 · más tolerante con lo que el OCR hace a la etiqueta «671 ZRZ…» (vertical, entre comillas):
+# prefijo con letras parecidas a dígitos («67I», «G71») y «ZRZ» leído «2RZ»/«ZR2»/«ZRZ.». El dígito
+# de control Code 39 sigue siendo el filtro: una forma corregida mal casi nunca lo cumple.
+SERIE_MODULO = re.compile(r"(?<![0-9A-Z])([0-9OQDILGSB|]{3}) ?([Z2]R[Z2])\.? ?([0-9OQDILSBZGT|]{7}) ?([0-9A-Z$%/+.\-])(?![0-9A-Z])")
 
 
 def formas_serie_modulo(texto: str) -> list[str]:
-    """«671ZRZ0539983E» / «671 ZRZ O539983 E» → «671 ZRZ0539983E» (forma del lector, con espacio)."""
+    """«671ZRZ0539983E» / «671 ZRZ O539983 E» / «"67I 2RZ0539983E"» → «671 ZRZ0539983E»."""
     limpio = re.sub(r"[^0-9A-Z$%/+.\-| \n]", "", str(texto or "").upper())
-    return [f"{m.group(1)} {m.group(2)}{m.group(3).translate(DIGITO)}{m.group(4)}"
+    return [f"{m.group(1).translate(DIGITO)} ZRZ{m.group(3).translate(DIGITO)}{m.group(4)}"
             for linea in limpio.splitlines() for m in SERIE_MODULO.finditer(re.sub(r" +", " ", linea))]
 
 
@@ -392,6 +456,84 @@ def _protocolo_control_serie_modulo(resultados: list[dict], informe: list) -> No
                       "último carácter", informe)
 
 
+FECHA_ETIQUETA_MODULO = re.compile(r"^\s*(\d{2})\s*\.\s*(\d{2})\s*\.\s*(\d{2})\s*$")
+
+
+def _fecha_dmy_etiqueta(texto) -> str | None:
+    """«10.04.25» → «2025-04-10». Sólo el formato de la etiqueta del módulo (puntos, año de 2 cifras)."""
+    from datetime import date
+    m = FECHA_ETIQUETA_MODULO.match(str(texto or ""))
+    if not m:
+        return None
+    dia, mes, anio = (int(g) for g in m.groups())
+    try:
+        return date(2000 + anio, mes, dia).isoformat()
+    except ValueError:
+        return None
+
+
+def _protocolo_fecha_modulo_formato_etiqueta(resultados: list[dict], informe: list) -> None:
+    """P55 · Fecha del módulo (J) por votos de fotos distintas, con el formato de su etiqueta.
+
+    El mismo texto «10.04.25» se aceptaba como fecha del módulo en una foto y quedaba como
+    «fecha ambigua» en otra (sin gancho del módulo en el texto de ESA foto). Aquí cada foto
+    distinta aporta un voto: las fechas ya asignadas al módulo y las ambiguas con el formato
+    exacto de la etiqueta (dd.mm.yy, con `formato_fecha_modulo: DMY`). Se publica sólo si un
+    valor tiene ≥2 fotos y más que cualquier otro; nunca una fecha posterior a la prueba.
+    """
+    clave = "module_date"
+    for fila in resultados:
+        if not _vacio(fila, clave):
+            continue
+        votos: dict[str, set] = defaultdict(set)
+        for c in fila.get("candidatos") or []:
+            if c.get("fuente") == "decision_lote":
+                continue
+            imagen = str(c.get("imagen") or c.get("valor_original") or "")
+            if c.get("clave") == clave and _fecha(c.get("valor_normalizado")):
+                votos[_fecha(c.get("valor_normalizado")).isoformat()].add(imagen)
+            elif c.get("clave") == "_fecha_ambigua":
+                valor = _fecha_dmy_etiqueta(c.get("valor_original"))
+                if valor:
+                    votos[valor].add(imagen)
+        orden = sorted(((len(fotos), valor) for valor, fotos in votos.items()), reverse=True)
+        if not orden or orden[0][0] < 2 or (len(orden) > 1 and orden[1][0] == orden[0][0]):
+            continue
+        n, valor = orden[0]
+        otros = ", ".join(f"{v} ({k})" for k, v in orden[1:]) or "ninguna"
+        _publicar(fila, clave, valor, "fecha_modulo_formato_etiqueta",
+                  f"{n} foto(s) distintas con la fecha de la etiqueta del módulo (dd.mm.yy); "
+                  f"otras lecturas: {otros}", informe)
+
+
+NIVEL = re.compile(r"^\d{2}[SK]$")
+
+
+def _protocolo_nivel_tablero_corroborado(resultados: list[dict], informe: list) -> None:
+    """P55 · Nivel del tablero (R): una lectura del lector del tablero + el mismo nivel visto por
+    el OCR general en OTRA foto, sin ninguna lectura en contra en el caso."""
+    clave = "dashboard_engineering_level"
+    for fila in resultados:
+        if not _vacio(fila, clave):
+            continue
+        propias = [v for v in _lecturas_tablero(fila, clave) if v not in (None, "", "None")]
+        if not propias or len(set(propias)) != 1 or not NIVEL.match(propias[0]):
+            continue
+        valor = propias[0]
+        fotos_p42 = {str(c.get("imagen")) for c in fila.get("candidatos") or []
+                     if c.get("clave") == clave and c.get("imagen")}
+        genericos = [c for c in fila.get("candidatos") or []
+                     if c.get("clave") == "_nivel_por_identificar"]
+        if not genericos or {str(c.get("valor_normalizado")) for c in genericos} != {valor}:
+            continue                                   # sin apoyo, o el OCR general dice otra cosa
+        otras_fotos = {str(c.get("imagen")) for c in genericos if c.get("imagen")} - fotos_p42
+        if not otras_fotos:
+            continue
+        _publicar(fila, clave, valor, "nivel_tablero_corroborado",
+                  f"el lector del tablero leyó «{valor}» y el OCR general lo vio igual en "
+                  f"{len(otras_fotos)} foto(s) más; ninguna lectura en contra", informe)
+
+
 def _modulo_visto(fila: dict) -> bool:
     return bool((fila.get("etiqueta_modulo") or {}).get("lecturas") or
                 [t for t in fila.get("trazabilidad") or [] if GANCHOS_MODULO.search(str(t.get("texto_crudo") or ""))])
@@ -417,7 +559,8 @@ def _unanime_lote(resultados: list[dict], clave: str, informe: list, minimo: int
 
 
 def aplicar(resultados: list[dict], vocabulario: dict | None = None, mapa_motivos: dict | None = None,
-            unanime_lote: int = 6) -> dict:
+            unanime_lote: int = 6, formato_fecha_modulo: str | None = "DMY",
+            nivel_partida: str = "proponer") -> dict:
     informe = _Informe()
 
     def paso(nombre: str, funcion, *args, **kwargs) -> None:
@@ -428,7 +571,10 @@ def aplicar(resultados: list[dict], vocabulario: dict | None = None, mapa_motivo
             informe.errores.append({"protocolo": nombre, "error": f"{type(exc).__name__}: {exc}"[:300]})
 
     paso("control_serie_modulo", _protocolo_control_serie_modulo, resultados, informe)
-    paso("nivel_modulo", _protocolo_nivel_modulo, resultados, informe)
+    paso("nivel_modulo", _protocolo_nivel_modulo, resultados, informe, nivel_partida)
+    if str(formato_fecha_modulo or "").upper() == "DMY":
+        paso("fecha_modulo_formato_etiqueta", _protocolo_fecha_modulo_formato_etiqueta, resultados, informe)
+    paso("nivel_tablero_corroborado", _protocolo_nivel_tablero_corroborado, resultados, informe)
     for clave in ("module_date", "module_part_number", "dashboard_date"):
         paso(f"desempate_por_lote:{clave}", _desempate_por_lote, resultados, clave, informe)
     for clave in ("dashboard_engineering_level", "dashboard_date"):
@@ -445,3 +591,32 @@ def aplicar(resultados: list[dict], vocabulario: dict | None = None, mapa_motivo
     return {"version": VERSION, "decisiones": list(informe), "total": len(informe),
             "por_regla": dict(sorted(por_regla.items())), "rechazadas": informe.rechazadas,
             "errores": informe.errores}
+
+
+def aplicar_en_copia(filas: list[dict], config: dict | None, raiz_proyecto=None) -> tuple[list[dict], dict]:
+    """P55 · Las mismas decisiones de lote, sobre una COPIA de las filas (Excel parcial).
+
+    Hasta P54 sólo se aplicaban al terminar la corrida completa: si el usuario detenía la
+    corrida, el Excel parcial salía sin la serie por dígito de control, el proveedor por N/P,
+    el motivo del pie del vídeo ni el nivel del tablero en lote, aunque las lecturas estaban.
+    Aquí se aplican sobre una copia: no se escribe `validacion.json` ni la caché, y cada valor
+    lleva su regla (`estado: decision_lote`) igual que en la corrida completa.
+    """
+    from copy import deepcopy
+    cfg_emp = ((config or {}).get("empresarial") or {})
+    cfg = cfg_emp.get("decisiones_lote") or {}
+    copia = deepcopy(list(filas or []))
+    if not cfg.get("activar", True) or not copia:
+        return copia, {"total": 0, "decisiones": [], "por_regla": {}, "errores": [], "omitido": True}
+    vocab = {}
+    try:
+        from utilidades.vocabulario_libro import rutas_configuradas, vocabulario
+        vocab = vocabulario(rutas_configuradas(config or {}, raiz_proyecto))
+    except Exception:                                             # noqa: BLE001
+        vocab = {}
+    informe = aplicar(copia, vocab, cfg.get("mapa_motivos"),
+                      unanime_lote=int(cfg.get("unanime_lote", 6)),
+                      formato_fecha_modulo=(cfg_emp.get("perfil_extraccion") or {}).get("formato_fecha_modulo"),
+                      nivel_partida=str(cfg.get("nivel_partida_01S", "proponer")))
+    return copia, informe
+

@@ -2947,10 +2947,21 @@ def _exportar_excel_parcial_pipeline() -> str | None:
             except (OSError, ValueError, json.JSONDecodeError):
                 pass
 
+        # P55 · las decisiones de lote (serie por dígito de control, proveedor por N/P,
+        # motivo del pie del vídeo, tablero en lote…) también en el Excel parcial: una corrida
+        # detenida ya no pierde valores que sus propias lecturas permiten decidir. Sobre copia.
+        informe_lote_parcial = None
+        try:
+            from decisiones_lote import aplicar_en_copia
+            filas, informe_lote_parcial = aplicar_en_copia(filas, CONFIG, RAIZ_PROYECTO)
+        except Exception as exc:                                      # noqa: BLE001
+            informe_lote_parcial = {"errores": [{"protocolo": "parcial",
+                                                 "error": f"{type(exc).__name__}: {exc}"[:300]}]}
         datos_parciales = {
             "raiz": estado.get("ruta"), "perfil": "empresarial", "parcial": True,
             "generado_en": datetime.now().isoformat(timespec="seconds"),
             "resultados": filas,
+            "decisiones_lote": informe_lote_parcial,
         }
         # V15.9: el Excel parcial colorea con los rangos confirmados de esta
         # ejecución, no con una preferencia posterior ajena al lote.

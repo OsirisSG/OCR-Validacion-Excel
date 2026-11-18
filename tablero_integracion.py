@@ -43,6 +43,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -84,6 +85,17 @@ class OpcionesTablero:
     serie_control: str = "preguntar"
     maximo_fotos_segunda: int = 400
     presupuesto_segunda_s: float = 900.0
+    # P55 · «exhaustiva» lee todas las fotos sin lectura (comportamiento P44-P54);
+    # «selectiva» lee sólo las que tienen indicios (texto con forma de fecha/N/P,
+    # pista del tablero) o se PARECEN a las fotos donde ya apareció la etiqueta,
+    # más unas pocas del resto. Lo no leído queda pendiente, nunca «sin dato».
+    segunda_pasada_modo: str = "exhaustiva"
+    segunda_similitud_minima: float = 0.80
+    segunda_sin_indicios_max: int = 8
+    # P55 · ninguna foto se descarta por regla: tras las probables, la búsqueda ESCALA al resto
+    # (de la más parecida a la menos) con este tiempo por carpeta. Lo que no alcance queda
+    # pendiente y la corrida siguiente continúa ahí (lo ya leído sale de la caché, sin costo).
+    segunda_escalada_s: float = 60.0
     guardar_recortes: bool = True
     cache: bool = True
     ruta_cache: str = ""
@@ -102,9 +114,79 @@ class OpcionesTablero:
                    serie_control=str(cfg.get("serie_control", "preguntar")),
                    maximo_fotos_segunda=int(cfg.get("maximo_fotos_segunda", 400)),
                    presupuesto_segunda_s=float(cfg.get("presupuesto_segunda_s", 900.0)),
+                   segunda_pasada_modo=str(cfg.get("segunda_pasada_modo", "selectiva")).strip().lower(),
+                   segunda_similitud_minima=float(cfg.get("segunda_similitud_minima", 0.80)),
+                   segunda_sin_indicios_max=int(cfg.get("segunda_sin_indicios_max", 8)),
+                   segunda_escalada_s=float(cfg.get("segunda_escalada_s", 60.0)),
                    guardar_recortes=bool(cfg.get("guardar_recortes", True)),
                    cache=bool(cfg.get("cache", True)),
                    ruta_cache=str(cfg.get("ruta_cache") or ""))
+
+
+def firma_visual(ruta: str | Path):
+    """P55 · Firma visual barata de una foto para buscar fotos PARECIDAS.
+
+    Decodifica la foto a 1/8 de resolución (decenas de ms, sin OCR) y devuelve
+    un histograma tono/saturación y una miniatura en gris normalizada. Sirve para
+    priorizar, nunca para leer datos. ``None`` si la foto no se puede abrir.
+    """
+    import cv2
+    import numpy as np
+    try:
+        datos = np.fromfile(str(ruta), dtype=np.uint8)   # rutas no ASCII en Windows
+        imagen = cv2.imdecode(datos, cv2.IMREAD_REDUCED_COLOR_8)
+        if imagen is None:
+            imagen = cv2.imdecode(datos, cv2.IMREAD_COLOR)
+    except Exception:                                   # noqa: BLE001
+        return None
+    if imagen is None or not imagen.size:
+        return None
+    hsv = cv2.cvtColor(imagen, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [12, 4], [0, 180, 0, 256]).flatten()
+    hist = hist / max(float(hist.sum()), 1.0)
+    gris = cv2.resize(cv2.cvtColor(imagen, cv2.COLOR_BGR2GRAY), (16, 16),
+                      interpolation=cv2.INTER_AREA).astype(np.float32).flatten()
+    gris -= gris.mean()
+    gris /= max(float(np.linalg.norm(gris)), 1e-6)
+    return {"hist": [round(float(v), 5) for v in hist], "gris": [round(float(v), 4) for v in gris]}
+
+
+def similitud_visual(a: dict | None, b: dict | None) -> float:
+    """0..1: intersección de histogramas (70 %) + correlación de la miniatura (30 %)."""
+    if not a or not b:
+        return 0.0
+    hist = sum(min(x, y) for x, y in zip(a.get("hist") or [], b.get("hist") or []))
+    corr = sum(x * y for x, y in zip(a.get("gris") or [], b.get("gris") or []))
+    return round(max(0.0, min(1.0, 0.7 * hist + 0.3 * max(0.0, corr))), 4)
+
+
+def ordenar_segunda_selectiva(pendientes: list[str], referencias: list[str],
+                              prioridad: dict[str, int], con_pista: set[str],
+                              firma: Callable[[str], dict | None],
+                              similitud_minima: float = 0.80,
+                              sin_indicios_max: int = 8,
+                              firmas_extra: list[dict] | None = None) -> tuple[list[str], list[str], dict]:
+    """P55 · Decide qué fotos lee la segunda pasada y en qué orden. Pura salvo `firma`.
+
+    Con indicios (siempre se leen): el OCR genérico vio fecha o N/P (prioridad ≥ 2),
+    el filtro barato vio el tablero, o la foto se parece (≥ ``similitud_minima``) a
+    una foto donde ya apareció la etiqueta. Del resto sólo se leen las
+    ``sin_indicios_max`` más parecidas / con dígitos. Devuelve (a_leer, resto, similitudes);
+    el resto va ORDENADO para la escalada (no es una exclusión).
+    ``firmas_extra``: firmas de fotos con la etiqueta en carpetas ANTERIORES de la corrida.
+    """
+    firmas_ref = [f for f in (firma(r) for r in referencias) if f] + [f for f in (firmas_extra or []) if f]
+    similitudes = {c: (max(similitud_visual(firma(c), f) for f in firmas_ref) if firmas_ref else 0.0)
+                   for c in pendientes}
+    def con_indicios(c: str) -> bool:
+        return (int(prioridad.get(c, 0)) >= 2 or c in con_pista
+                or similitudes[c] >= similitud_minima)
+    clave = lambda c: (-int(con_indicios(c)), -int(prioridad.get(c, 0)), -similitudes[c], c)
+    ordenadas = sorted(pendientes, key=clave)
+    fuertes = [c for c in ordenadas if con_indicios(c)]
+    resto = [c for c in ordenadas if not con_indicios(c)]
+    limite = max(0, int(sin_indicios_max))
+    return fuertes + resto[:limite], resto[limite:], similitudes
 
 
 class MotorVigilado:
@@ -499,6 +581,29 @@ def aplicar_regla_ultimo_caracter(estados: dict, lecturas: dict,
         if politica not in {"completa", "sin_control"} and estado.get("estado") == "consenso" and \
                 str(estado.get("valor") or "").upper() in {completa, dm} and impreso_igual:
             return                        # DataMatrix + impreso iguales: ya confirmado, no se reabre
+        # P55 · «cuando haya mucha duda y no se vea bien, al formulario» (usuario, 17/11): el texto
+        # impreso puede NO traer el último carácter (a veces no se imprime) y eso no es duda; pero si
+        # el impreso trae OTRO CUERPO (R40 frente a R4O, R413 frente a R4I3) las dos fuentes no
+        # concuerdan en lo que sí se ve: se pregunta, con el DataMatrix como opción recomendada.
+        cuerpo_dm = re.sub(r"\s+", "", base)
+        otros_cuerpos = []
+        for l in propias:
+            if es_dm(l):
+                continue
+            leido = re.sub(r"\s+", "", str(l["valor"]).upper())
+            cuerpo = leido[:-1] if len(leido) == len(cuerpo_dm) + 1 else leido if len(leido) == len(cuerpo_dm) else None
+            if cuerpo is not None and cuerpo != cuerpo_dm:
+                otros_cuerpos.append(str(l["valor"]).upper())
+        if politica in {"completa", "sin_control"} and otros_cuerpos:
+            otros = list(dict.fromkeys(otros_cuerpos))
+            estado.update(estado="en_duda", valor=None,
+                          valor_propuesto=completa if politica == "completa" else base,
+                          variantes=list(dict.fromkeys([completa if politica == "completa" else base]
+                                                       + otros + [base])),
+                          regla="datamatrix_e_impreso_con_otro_cuerpo",
+                          motivo=(f"el DataMatrix ({dm}, control válido) y el texto impreso ({', '.join(otros[:2])}) "
+                                  "no dicen lo mismo antes del último carácter: confírmalo en el formulario"))
+            return
         if politica in {"completa", "sin_control"}:
             valor = completa if politica == "completa" else base
             estado.update(estado="consenso", valor=valor, valor_propuesto=None, variantes=[],
@@ -698,7 +803,9 @@ def procesar_caso_tablero(caso: dict, fotos: list[dict], opciones: OpcionesTable
                           lecturas_genericas: dict | None = None,
                           prioridad_segunda: dict[str, int] | None = None,
                           cache: "CacheLecturasP42 | None" = None,
-                          textos_por_foto: dict[str, str] | None = None) -> dict:
+                          textos_por_foto: dict[str, str] | None = None,
+                          firmador: Callable[[str], dict | None] | None = None,
+                          referencias_lote: list | None = None) -> dict:
     """Lee el tablero de UN caso con las reglas P42 y devuelve candidatos + cobertura + estado.
 
     Nunca lanza por un fallo de lectura: cada foto que falla queda con su error y cuenta como
@@ -797,6 +904,10 @@ def procesar_caso_tablero(caso: dict, fotos: list[dict], opciones: OpcionesTable
                                "motivo": "el filtro barato no vio ancla del tablero (no es examen OCR)"}
 
     def leer_candidata(candidata: dict, pasada: int = 1) -> None:
+        # P55 · sin `nonlocal`, el `desde_cache += 1` de abajo hacía a Python tratar la variable
+        # como local: en cuanto una foto salía de la caché (2.ª corrida sobre las mismas
+        # fotos), TODO el paso del tablero fallaba con UnboundLocalError (O/P/Q/R vacías).
+        nonlocal desde_cache
         vigilar()
         clave = candidata["ruta"]
         foto = fotos_por_clave[clave]
@@ -901,6 +1012,15 @@ def procesar_caso_tablero(caso: dict, fotos: list[dict], opciones: OpcionesTable
         extra_serie["motivo"] = "serie sin cerrar en la primera pasada"
     segunda = {"ejecutada": False, "motivo": "", "examinadas": 0, "lecturas": 0,
                "presupuesto_agotado": False, "consenso_alcanzado": False}
+
+    def firma(clave: str):
+        """P55 · firma visual de la foto (caché por contenido; ≈10 ms la primera vez)."""
+        guardada = cache.obtener(huella(clave), "firma_visual") if cache is not None else None
+        if guardada is None:
+            guardada = (firmador or firma_visual)(fotos_por_clave[clave]["ruta"])
+            if cache is not None and guardada is not None:
+                cache.guardar(huella(clave), "firma_visual", guardada)
+        return guardada
     fecha_cerrada = (cierre.get("dashboard_date") not in (None, "")
                      and not (cierre.get("dudoso") or {}).get("dashboard_date"))
     if fecha_cerrada:
@@ -917,6 +1037,24 @@ def procesar_caso_tablero(caso: dict, fotos: list[dict], opciones: OpcionesTable
         # fecha o de sticker (llega antes a dos lecturas iguales y para); todas siguen en la lista.
         if prioridad_segunda:
             pendientes.sort(key=lambda c: -int(prioridad_segunda.get(c, 0)))
+        omitidas: list[str] = []
+        if opciones.segunda_pasada_modo == "selectiva" and pendientes:
+            # P55 · primero las fotos con indicios o PARECIDAS a donde ya se vio la etiqueta.
+            referencias = sorted(con_lectura) or sorted(c["ruta"] for c in candidatas)
+            con_pista = {c["ruta"] for c in candidatas}
+            pendientes, omitidas, similitudes = ordenar_segunda_selectiva(
+                pendientes, referencias, prioridad_segunda or {}, con_pista, firma,
+                opciones.segunda_similitud_minima, opciones.segunda_sin_indicios_max,
+                firmas_extra=list(referencias_lote or []))
+            segunda["modo"] = "selectiva"
+            segunda["probables"] = len(pendientes)
+            segunda["escalada_candidatas"] = len(omitidas)
+            segunda["referencias_visuales"] = len(referencias) + len(referencias_lote or [])
+        else:
+            segunda["modo"] = "exhaustiva"
+        # P55 · escalada: el resto va DETRÁS de las probables, con su propio tiempo por carpeta.
+        limite_probables = len(pendientes)
+        pendientes = pendientes + omitidas
         segunda.update(ejecutada=True, motivo="dashboard_date sin cierre seguro: ante duda, buscar más",
                        candidatas=len(pendientes))
         for clave in pendientes:
@@ -926,6 +1064,7 @@ def procesar_caso_tablero(caso: dict, fotos: list[dict], opciones: OpcionesTable
         def marcar(clave: str, estado: str, motivo: str) -> None:
             por_foto[clave].update(estado=estado, motivo=motivo)
         inicio = reloj()
+        inicio_escalada = None
         nuevas: list[dict] = []
         for posicion, clave in enumerate(pendientes):
             vigilar()
@@ -934,6 +1073,14 @@ def procesar_caso_tablero(caso: dict, fotos: list[dict], opciones: OpcionesTable
             if reloj() - inicio > opciones.presupuesto_segunda_s:
                 segunda["presupuesto_agotado"] = True
                 break
+            if segunda.get("modo") == "selectiva" and posicion >= limite_probables:
+                if inicio_escalada is None:
+                    inicio_escalada = reloj()
+                    segunda["escalada_iniciada"] = True
+                elif reloj() - inicio_escalada > opciones.segunda_escalada_s:
+                    segunda["escalada_agotada"] = True
+                    break
+                segunda["escalada_leidas"] = segunda.get("escalada_leidas", 0) + 1
             foto = fotos_por_clave[clave]
             antes = lector.errores_ocr
             datos = cache.obtener(huella(clave), "fechas") if cache is not None else None
@@ -980,12 +1127,28 @@ def procesar_caso_tablero(caso: dict, fotos: list[dict], opciones: OpcionesTable
                 if segunda["consenso_alcanzado"]:
                     marcar(clave, "no_examinada_consenso_alcanzado",
                            "la segunda pasada paró al llegar a dos lecturas iguales del sticker")
+                elif segunda.get("escalada_agotada"):
+                    marcar(clave, "pendiente_siguiente_corrida",
+                           f"escalada: se agotaron los {opciones.segunda_escalada_s:.0f} s por carpeta; "
+                           "la próxima corrida continúa aquí (lo ya leído sale de la caché)")
                 else:
                     marcar(clave, "pendiente_limite_segunda",
                            "presupuesto de tiempo agotado" if segunda["presupuesto_agotado"]
                            else f"máximo de {opciones.maximo_fotos_segunda} fotos")
+        segunda["pendientes_siguiente_corrida"] = sum(
+            1 for c in pendientes if por_foto[c]["estado"] == "pendiente_siguiente_corrida")
         cierre = cerrar()
 
+    # P55 · lo aprendido en esta carpeta ayuda a las siguientes: firmas de las fotos donde SÍ
+    # apareció el tablero (con lectura en cualquier pasada), para ordenar la búsqueda del resto.
+    if opciones.segunda_pasada_modo == "selectiva" and referencias_lote is not None:
+        con_tablero = {l["ruta_relativa"] for ls in lecturas.values() for l in ls
+                       if l.get("ruta_relativa") in fotos_por_clave}
+        for clave in sorted(con_tablero)[:6]:
+            firma_ref = firma(clave)
+            if firma_ref:
+                referencias_lote.append(firma_ref)
+        del referencias_lote[:-40]
     estados = estado_de_campos(cierre, lecturas, por_foto)
     aplicar_regla_ultimo_caracter(estados, lecturas, politica=opciones.serie_control)
     alertas = []
@@ -1015,21 +1178,40 @@ def ejecutar_seguro(caso: dict, fotos: list[dict], opciones: OpcionesTablero,
                     lecturas_genericas: dict | None = None,
                     prioridad_segunda: dict[str, int] | None = None,
                     cache: "CacheLecturasP42 | None" = None,
-                    textos_por_foto: dict[str, str] | None = None) -> dict:
+                    textos_por_foto: dict[str, str] | None = None,
+                    referencias_lote: list | None = None) -> dict:
     """Como `procesar_caso_tablero`, pero un fallo inesperado deja el caso en `error` (con
     todas las fotos pendientes) en vez de tumbar la corrida. La pausa/cancelación sí sube."""
-    try:
+    def correr(cache_usada):
         return procesar_caso_tablero(caso, fotos, opciones, dir_corrida, fabrica_lector, control,
                                      lecturas_genericas=lecturas_genericas,
-                                     prioridad_segunda=prioridad_segunda, cache=cache,
-                                     textos_por_foto=textos_por_foto)
+                                     prioridad_segunda=prioridad_segunda, cache=cache_usada,
+                                     textos_por_foto=textos_por_foto, referencias_lote=referencias_lote)
+    try:
+        return correr(cache)
     except _Interrumpido as envuelta:
         raise envuelta.original
-    except Exception as exc:                                # noqa: BLE001
-        por_foto = {_clave_foto(f): {"estado": "pendiente_error_interno",
-                                     "motivo": f"{type(exc).__name__}: {exc}"[:200]} for f in fotos}
-        return _resultado_vacio(caso, "error", f"fallo interno del paso tablero: "
-                                f"{type(exc).__name__}: {exc}"[:300], por_foto)
+    except Exception as primero:                            # noqa: BLE001
+        if cache is None:
+            exc = primero
+        else:
+            # P55 · un fallo interno no debe vaciar el tablero de todo el lote: se reintenta
+            # una vez SIN caché (lee de nuevo las fotos) y queda avisado en las alertas.
+            try:
+                resultado = correr(None)
+                resultado.setdefault("alertas", []).append({
+                    "codigo": "TABLERO_P42_REINTENTO_SIN_CACHE", "nivel": "warning",
+                    "mensaje": (f"El paso del tablero falló con la caché ({type(primero).__name__}: "
+                                f"{primero})"[:200] + "; se repitió sin caché y terminó.")})
+                return resultado
+            except _Interrumpido as envuelta:
+                raise envuelta.original
+            except Exception as segundo:                    # noqa: BLE001
+                exc = segundo
+    por_foto = {_clave_foto(f): {"estado": "pendiente_error_interno",
+                                 "motivo": f"{type(exc).__name__}: {exc}"[:200]} for f in fotos}
+    return _resultado_vacio(caso, "error", f"fallo interno del paso tablero: "
+                            f"{type(exc).__name__}: {exc}"[:300], por_foto)
 
 
 def informe_corrida(resultados: list[dict]) -> dict:

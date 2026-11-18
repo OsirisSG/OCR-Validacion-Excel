@@ -373,6 +373,8 @@ def ejecutar_pipeline(ruta_raiz: str | Path, config: dict | None = None,
     }
     if validacion.get("informe_tablero_p42"):
         resumen["fases"]["tablero_p42"] = dict(validacion["informe_tablero_p42"])
+    if validacion.get("tiempos_etapas_seg"):
+        resumen["fases"]["tiempos_etapas_seg"] = dict(validacion["tiempos_etapas_seg"])
 
     # C7: la identidad autoritativa se persiste con los resultados y viaja a
     # los generadores Excel (ES/EN/DE) para identificación coherente (P07).

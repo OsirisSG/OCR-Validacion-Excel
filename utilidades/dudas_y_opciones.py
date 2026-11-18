@@ -307,6 +307,16 @@ def construir_dudas(libro_filas: dict[str, dict], lecturas: dict[str, dict],
                 opciones.append(_opcion(valor, "vocabulario_libro",
                                         f"aparece {n} vez/veces en el libro histórico (no es lectura)",
                                         0.3, DONDE_BUSCAR.get(campo, [])))
+            propuesta = (fuentes_caso.get("propuestas_lote") or {}).get(campo)
+            if propuesta and propuesta.get("valor"):
+                opciones.insert(0, _opcion(propuesta["valor"], "propuesta_de_la_corrida",
+                                           str(propuesta.get("motivo") or "regla de la corrida")[:200],
+                                           0.55, DONDE_BUSCAR.get(campo, [])))
+                for k, alternativa in enumerate(propuesta.get("alternativas") or []):
+                    if alternativa.get("valor") and alternativa["valor"] != propuesta["valor"]:
+                        opciones.insert(1 + k, _opcion(alternativa["valor"], "alternativa_de_la_corrida",
+                                                       str(alternativa.get("motivo") or "")[:200], 0.4,
+                                                       DONDE_BUSCAR.get(campo, [])))
             votos = (fuentes_caso.get("ocr") or {}).get(campo) or {}
             total_imagenes = sum(votos.values()) if votos else 0
             # una sola imagen diciendo algo no es una lectura: es una coincidencia
@@ -342,6 +352,15 @@ def construir_dudas(libro_filas: dict[str, dict], lecturas: dict[str, dict],
             else:
                 motivo, detalle = "sin_lectura_valida", ("hay propuestas, pero ninguna es una "
                                                          "lectura directa del campo")
+            # P55 · el «ZRZ 02S» impreso no es el nivel K aunque el OCR lo lea en otro renglón
+            if campo == "engineering_level" and fuentes_caso.get("nivel_zrz") and not propuesta:
+                impresos = {str(v).upper() for v in fuentes_caso["nivel_zrz"]}
+                fuera = [o for o in opciones if o["valor"] not in (None, "") and o["fuente"] == "lectura_ocr"
+                         and str(o["valor"]).upper() in impresos]
+                opciones = [o for o in opciones if o not in fuera]
+                descartadas = descartadas + [{**o, "motivo_descarte": "es el «ZRZ " + str(o["valor"]) +
+                                              "» impreso en la etiqueta (igual en todas), no la estampa del nivel"}
+                                             for o in fuera]
             # P50 · nomenclatura del usuario: prototipo → ##K, serie → ##S (nivel del módulo)
             tipo = fuentes_caso.get("tipo_pieza")
             if campo == "engineering_level" and tipo in {"prototipo", "serie"}:
@@ -354,12 +373,16 @@ def construir_dudas(libro_filas: dict[str, dict], lecturas: dict[str, dict],
             evidencia_campo = (fuentes_caso.get("evidencia") or {}).get(campo) or {}
             for opcion in opciones:
                 opcion["evidencia"] = evidencia_de_opcion(evidencia_campo, opcion["valor"])
+            # P55 · si ninguna opción trae foto propia, se ofrecen las fotos donde buscar
+            sin_foto = not any(e.get("ruta") for o in opciones for e in o.get("evidencia") or [])
+            sugeridas = list((fuentes_caso.get("fotos_sugeridas") or {}).get(campo) or []) if sin_foto else []
             dudas.append({
                 "id": _id(caso, campo), "caso": caso, "campo": campo, "pieza": PIEZAS.get(campo, ""),
                 "columna": columnas.get(campo), "motivo": motivo, "detalle": detalle,
                 "donde_mirar": DONDE_BUSCAR.get(campo, []),
                 "opciones": opciones,
                 "opciones_descartadas": descartadas,
+                "fotos_sugeridas": sugeridas,
                 "opcion_recomendada": next((o["valor"] for o in opciones
                                             if o["valor"] is not None), None),
             })
@@ -492,6 +515,68 @@ def _linea_que_contiene(resultado_ocr: dict, texto) -> list | None:
     return None
 
 
+# P55 · ANCLAS DE TEXTO por campo (guía de posición de códigos del usuario): lo impreso junto al
+# dato que dice «aquí está». Se buscan en las líneas que el OCR YA leyó (sin OCR nuevo) y el panel
+# las dibuja en azul junto al recuadro naranja de la propuesta.
+ANCLAS_TEXTO: dict[str, re.Pattern] = {
+    "modulo": re.compile(r"ZRZ|AUTOL|VW\s*AG|AIRBAG\s*MOD|MADE\s*IN|2GJ\s*\.?\s*880|P\s*/\s*N\s*CUST|PROTOTYP", re.I),
+    "tablero": re.compile(r"N\s*/\s*P|2GJ\s*\.?\s*857|INT\s*316|BARCODE|LUZ\s*MAR", re.I),
+    "video": re.compile(r"EDAG|TESTLAB|REC\s*\d{3,}|SCHUTTER|VW\s*316", re.I),
+}
+
+
+# P55 · anclas DÉBILES: también aparecen en otras etiquetas (la del generador, dentro de la bolsa,
+# dice «Autoliv … PROTOTYPE»). Solas no prueban que la foto sea la etiqueta buscada: hace falta
+# al menos una FUERTE de la misma pieza en la foto.
+ANCLAS_DEBILES = re.compile(r"AUTOL|PROTOTYP|BARCODE|LUZ\s*MAR", re.I)
+
+
+def familia_campo(campo: str) -> str:
+    if campo.startswith("dashboard_"):
+        return "tablero"
+    if campo.startswith("module_") or campo in {"engineering_level", "inflator_supplier", "inflator_type"}:
+        return "modulo"
+    if campo in {"test_reason", "test_place", "test_date", "test_number", "week", "temperature_condition"}:
+        return "video"
+    return ""
+
+
+def anclas_de_texto(resultado_ocr: dict, campo: str, caja_valor=None, maximo: int = 3) -> list[dict]:
+    """Cajas [x, y, w, h] de las líneas ancla del campo, las más cercanas al valor primero."""
+    patron = ANCLAS_TEXTO.get(familia_campo(campo))
+    if patron is None:
+        return []
+    salida = []
+    for unidad in list(resultado_ocr.get("lineas_texto") or []):
+        caja = unidad.get("bbox") if isinstance(unidad, dict) else None
+        texto = str(unidad.get("texto") or "") if isinstance(unidad, dict) else ""
+        if not (caja and len(caja) == 4 and patron.search(texto)):
+            continue
+        caja = [int(round(float(v))) for v in caja]
+        if caja_valor and caja == list(caja_valor):
+            continue
+        debil = bool(ANCLAS_DEBILES.search(texto)) and not any(
+            m for m in patron.finditer(texto) if not ANCLAS_DEBILES.fullmatch(m.group()))
+        salida.append({"caja": caja, "texto": texto[:40], "debil": debil})
+    if not any(not a["debil"] for a in salida):
+        return []                         # sólo anclas débiles: no se sabe si es esta etiqueta
+    if caja_valor:
+        cx, cy = caja_valor[0] + caja_valor[2] / 2, caja_valor[1] + caja_valor[3] / 2
+        radio = 3.5 * (caja_valor[2] ** 2 + caja_valor[3] ** 2) ** 0.5 + 150
+        distancia = lambda a: ((a["caja"][0] + a["caja"][2] / 2 - cx) ** 2      # noqa: E731
+                               + (a["caja"][1] + a["caja"][3] / 2 - cy) ** 2) ** 0.5
+        salida = sorted((a for a in salida if distancia(a) <= radio), key=distancia)
+    return [{"caja": a["caja"], "texto": a["texto"]} for a in salida[:maximo]]
+
+
+def foto_es_de_la_pieza(texto: str, campo: str) -> bool:
+    """La foto muestra la etiqueta de la pieza: al menos un ancla FUERTE (no sólo «Autoliv»/«PROTOTYPE»)."""
+    patron = ANCLAS_TEXTO.get(familia_campo(campo))
+    if patron is None:
+        return True
+    return any(not ANCLAS_DEBILES.fullmatch(m.group()) for m in patron.finditer(str(texto or "")))
+
+
 def _evidencia_de_fila(fila: dict, maximo: int = 4) -> dict[str, dict[str, list[dict]]]:
     """P48 · {campo: {VALOR: [{foto, ruta, caja, giro, recorte, fuente, texto}]}} para el panel.
 
@@ -521,11 +606,13 @@ def _evidencia_de_fila(fila: dict, maximo: int = 4) -> dict[str, dict[str, list[
             continue
         if fuente not in {"ocr", "qr", "manual", "etiqueta_modulo"}:
             continue
+        caja_valor = (list(candidato["bbox_original"]) if candidato.get("bbox_original")
+                      else _linea_que_contiene(resultado, candidato.get("valor_original"))
+                      or _linea_que_contiene(resultado, valor))
         anotar(campo, valor, {
             "foto": rel, "ruta": str(candidato.get("imagen_absoluta") or foto.get("ruta") or ""),
-            "caja": (list(candidato["bbox_original"]) if candidato.get("bbox_original")
-                     else _linea_que_contiene(resultado, candidato.get("valor_original"))
-                     or _linea_que_contiene(resultado, valor)),
+            "campo": campo, "anclas": anclas_de_texto(resultado, campo, caja_valor),
+            "caja": caja_valor,
             "giro": float(resultado.get("rotacion_manual_aplicada_grados") or 0),
             "recorte": "", "fuente": {"ocr": "lectura OCR", "qr": "código", "manual": "corrección manual",
                                       "etiqueta_modulo": "lector de la etiqueta del módulo"}[fuente],
@@ -537,10 +624,74 @@ def _evidencia_de_fila(fila: dict, maximo: int = 4) -> dict[str, dict[str, list[
             if campo not in CAMPOS_RELLENABLES or valor in (None, "") or lectura.get("descartada"):
                 continue
             foto = fotos.get(rel) or {}
-            anotar(campo, valor, {"foto": rel, "ruta": str(foto.get("ruta") or ""), "caja": None, "giro": 0,
+            anotar(campo, valor, {"foto": rel, "ruta": str(foto.get("ruta") or ""), "caja": None,
+                                  "giro": float((foto.get("resultado_ocr") or {}).get("rotacion_manual_aplicada_grados") or 0),
+                                  "campo": campo, "anclas": anclas_de_texto(foto.get("resultado_ocr") or {}, campo),
+                                  "ancla_lector": str(lectura.get("ancla") or ""),
                                   "recorte": str(lectura.get("recorte") or ""),
                                   "fuente": "lector del tablero" + (" (impreso)" if lectura.get("origen") == "impreso_junto_a_datamatrix" else ""),
                                   "texto": str(lectura.get("texto") or "")[:120]})
+    return salida
+
+
+GANCHOS_MODULO_TEXTO = re.compile(r"2GJ\s*\.?\s*880|ZRZ|AIRBAG\s*MOD|AUTOLIV|DACHAU|\b\d{2}\.\d{2}\.\d{2}\b", re.I)
+GANCHOS_TABLERO_TEXTO = re.compile(r"2GJ\s*\.?\s*857|N\s*/\s*P|052\s*3K|\b\d{1,2}[/.]\d{1,2}[/.]\d{2,4}\b", re.I)
+ESTADOS_PISTA_TABLERO = {"leida_con_lectura", "leida_sin_lectura", "fuera_de_cupo", "segunda_con_fecha",
+                         "segunda_sin_fecha", "pendiente_siguiente_corrida", "pendiente_limite_segunda"}
+
+
+def _fotos_sugeridas(fila: dict, maximo: int = 4) -> dict[str, list[dict]]:
+    """P55 · Fotos DONDE BUSCAR cada campo cuando ninguna opción trae foto propia.
+
+    Antes, una duda «sin lectura válida» o propuesta por «otros casos del libro» llegaba al
+    panel sin ninguna imagen. Aquí se eligen, sin OCR nuevo, las fotos del caso con más
+    probabilidad de mostrar el dato: las que el filtro del tablero marcó con pista (campos del
+    tablero), las que tienen texto de la etiqueta del módulo (campos del módulo) y, si no hay,
+    las fotos con más texto leído. Sólo rutas de la corrida (lista cerrada por token).
+    """
+    imagenes = [i for i in fila.get("imagenes") or [] if i.get("ruta") and i.get("ruta_relativa")]
+    por_rel = {str(i["ruta_relativa"]): i for i in imagenes}
+    textos = {str(t.get("ruta_relativa")): str(t.get("texto_crudo") or "")
+              for t in fila.get("trazabilidad") or [] if t.get("ruta_relativa")}
+
+    def dato(rel: str, motivo: str, campo: str = "") -> dict:
+        imagen = por_rel[rel]
+        resultado = imagen.get("resultado_ocr") or {}
+        return {"foto": rel, "ruta": str(imagen["ruta"]), "caja": None,
+                "campo": campo, "anclas": anclas_de_texto(resultado, campo) if campo else [],
+                "giro": float(resultado.get("rotacion_manual_aplicada_grados") or 0),
+                "recorte": "", "fuente": f"dónde buscar · {motivo}", "texto": ""}
+
+    def por_texto(patron) -> list[str]:
+        con = [(len(patron.findall(textos.get(rel, ""))), len(textos.get(rel, "")), rel) for rel in por_rel]
+        return [rel for n, _, rel in sorted(con, reverse=True) if n]
+
+    con_texto = [rel for _, rel in sorted(((len(re.sub(r"\W", "", textos.get(rel, ""))), rel)
+                                           for rel in por_rel), reverse=True) if _ > 0]
+    cobertura = ((fila.get("tablero_p42") or {}).get("cobertura") or {}).get("por_foto") or {}
+    pista_tablero = [rel for rel, d in sorted(cobertura.items())
+                     if rel in por_rel and (d or {}).get("estado") in ESTADOS_PISTA_TABLERO]
+    tablero = list(dict.fromkeys(por_texto(GANCHOS_TABLERO_TEXTO) + pista_tablero))
+    modulo = list(dict.fromkeys(
+        [str(l.get("foto") or l.get("ruta_relativa") or "") for l in
+         ((fila.get("etiqueta_modulo") or {}).get("lecturas") or []) if isinstance(l, dict)]
+        + por_texto(GANCHOS_MODULO_TEXTO)))
+    # P55 · sólo fotos con un ancla FUERTE del módulo (la etiqueta del generador también dice
+    # «Autoliv … PROTOTYPE» y no tiene el dato): las del lector dedicado ya la confirmaron
+    dedicadas = {str(l.get("foto") or "") for l in ((fila.get("etiqueta_modulo") or {}).get("lecturas") or [])
+                 if isinstance(l, dict) and l.get("es_modulo")}
+    modulo = [rel for rel in modulo if rel in por_rel
+              and (rel in dedicadas or foto_es_de_la_pieza(textos.get(rel, ""), "module_date"))]
+    salida: dict[str, list[dict]] = {}
+    for campo in CAMPOS_RELLENABLES:
+        if campo.startswith("dashboard_"):
+            lista, motivo = (tablero, "el filtro del tablero vio una etiqueta") if tablero else (con_texto, "foto con texto")
+        elif campo.startswith("module_") or campo in {"engineering_level", "inflator_supplier"}:
+            lista, motivo = (modulo, "texto de la etiqueta del módulo") if modulo else (con_texto, "foto con texto")
+        else:
+            lista, motivo = con_texto, "foto con texto"
+        if lista:
+            salida[campo] = [dato(rel, motivo, campo) for rel in lista[:maximo]]
     return salida
 
 
@@ -559,6 +710,10 @@ def lecturas_desde_validacion(validacion: dict, vocabulario: dict | None = None
             por_numero.setdefault(numero, []).append(fila)
     lecturas: dict[str, dict] = {}
     ambiguos: list[str] = []
+    # P55 · el nivel impreso tras «ZRZ» (02S) es igual en todas las etiquetas: no es la estampa K.
+    nivel_zrz = sorted({str(c.get("valor_normalizado")) for f in validacion.get("resultados") or []
+                        for c in f.get("candidatos") or []
+                        if c.get("clave") == "_nivel_texto_zrz" and c.get("valor_normalizado")})
     for numero, filas in sorted(por_numero.items()):
         if len({f.get("case_key") for f in filas}) > 1:
             ambiguos.append(numero)
@@ -576,6 +731,11 @@ def lecturas_desde_validacion(validacion: dict, vocabulario: dict | None = None
         lecturas[numero] = {
             "tipo_pieza": fila.get("tipo_pieza"),
             "evidencia": _evidencia_de_fila(fila),
+            "fotos_sugeridas": _fotos_sugeridas(fila),
+            "nivel_zrz": nivel_zrz,
+            # P55 · propuestas de las reglas de la corrida que NO se publican (p. ej. nivel 01S)
+            "propuestas_lote": {c: dict(d["propuesta_lote"]) for c, d in (fila.get("campos") or {}).items()
+                                if isinstance(d, dict) and isinstance(d.get("propuesta_lote"), dict)},
             "tablero_p42": {campo: dict(dato.get("votos") or {}) for campo, dato in tablero.items()
                             if dato.get("votos")},
             "variantes": {campo: list(dato.get("variantes") or []) for campo, dato in tablero.items()

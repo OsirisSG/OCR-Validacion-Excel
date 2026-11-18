@@ -74,8 +74,15 @@ def test_nivel_por_estampa_con_sufijo_y_nivel_de_partida_en_serie():
     assert proto["campos"]["engineering_level"]["valor"] == "66K"
     assert proto_mal["campos"]["engineering_level"]["valor"] is None
     assert proto_mal["campos"]["engineering_level"]["valor_propuesto"] is None   # 02S no cabe en prototipo
-    assert all(f["campos"]["engineering_level"]["valor"] == "01S" for f in serie)
+    # P55 · el nivel de partida 01S es una suposición: por defecto va al panel como propuesta
+    # (en la corrida real del 17/11 publicó 01S en un prototipo 66K), no al Excel.
+    assert all(f["campos"]["engineering_level"].get("valor") is None for f in serie)
+    assert all(f["campos"]["engineering_level"]["propuesta_lote"]["valor"] == "01S" for f in serie)
     assert proto["tipo_pieza"] == "prototipo" and serie[0]["tipo_pieza"] == "serie"
+    # con `decisiones_lote.nivel_partida_01S: publicar` se publica como antes
+    serie = [_fila(str(993120 + i), lecturas_modulo=[{"foto": "a", "es_modulo": True}]) for i in range(3)]
+    DL.aplicar(serie, {}, nivel_partida="publicar")
+    assert all(f["campos"]["engineering_level"]["valor"] == "01S" for f in serie)
 
 
 def test_dos_casos_de_serie_sin_estampa_no_bastan_para_el_nivel_de_partida():

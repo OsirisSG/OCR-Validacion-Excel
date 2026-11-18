@@ -60,7 +60,10 @@ def test_prototipo_no_recibe_01s_y_su_nivel_sale_de_dos_lecturas():
     serie = [_fila(str(10 + i), lecturas_modulo=[{"foto": "a", "es_modulo": True}]) for i in range(3)]
     DL.aplicar([proto, *serie], {})
     assert proto["campos"]["engineering_level"]["valor"] == "66K"          # estampa + texto de la etiqueta
-    assert all(f["campos"]["engineering_level"]["valor"] == "01S" for f in serie)
+    # P55 · el 01S de partida es una suposición: propuesta en el panel, no valor publicado
+    assert all(f["campos"]["engineering_level"].get("valor") is None for f in serie)
+    assert all(f["campos"]["engineering_level"]["propuesta_lote"]["valor"] == "01S" for f in serie)
+    assert "propuesta_lote" not in proto["campos"]["engineering_level"]     # el prototipo nunca recibe 01S
     solo_texto = _fila("2", textos=[modulo], lecturas_modulo=[{"foto": "a", "es_modulo": True}])
     DL.aplicar([solo_texto, *[_fila(str(20 + i), lecturas_modulo=[{"foto": "a", "es_modulo": True}]) for i in range(3)]], {})
     assert solo_texto["campos"]["engineering_level"].get("valor") is None  # una sola lectura: duda

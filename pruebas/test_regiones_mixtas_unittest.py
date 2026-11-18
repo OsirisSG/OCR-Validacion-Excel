@@ -35,7 +35,10 @@ class RegionesMixtas(unittest.TestCase):
             foto=Path(d)/'foto.bin'
             foto.write_bytes(b'foto simulada')
             config={'aprendizaje':{'directorio':str(Path(d)/'memoria'),'activar':False},
-                    'ocr':{'margen_recorte':0,'zoom_minimo':1,'zoom_maximo':1},'fase1':{}}
+                    'ocr':{'margen_recorte':0,'zoom_minimo':1,'zoom_maximo':1,
+                           # P55 · este motor simulado responde por NÚMERO de llamada (4 por
+                           # región): se prueba el modo exhaustivo, que sigue disponible.
+                           'orientacion_por_forma':False,'salida_temprana_orientacion':False},'fase1':{}}
             resultado=contexto['extraer_texto_empresarial'](str(foto),config)
         self.assertEqual(motor.llamadas,8)
         self.assertEqual([r['orientacion_grados'] for r in resultado['recortes']],[0,90])

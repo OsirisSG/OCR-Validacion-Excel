@@ -12,7 +12,7 @@ Registro corto de cada tarea hecha en el repo: qué se pidió, qué se cambió, 
 
 | Pendiente | Desde | Notas |
 |---|---|---|
-| Subir `parche-p55` a GitHub y abrir PR | 17/11 | Solo está en local |
+| Revisar y fusionar el PR #4 en `main`; después cerrar #2 y #3, que quedan de sobra | 07/12 | El PR junta P42 r3 → P56 |
 | Saber qué es la «matriz de confusión» que ve Osiris | 17/11 | Candidatas: ventana de rangos, «Matriz de tiempo de apertura», hoja «Matriz de cumplimiento» |
 | Elegir convención de la serie del tablero (`completa` / `sin_control` / `preguntar`) | 16/11 | P55 ya escribe la serie completa por defecto |
 | Sustituir las constantes provisionales FORVIA y `3mm ¨C¨` | 16/11 | Deben salir de lecturas reales |
@@ -20,6 +20,14 @@ Registro corto de cada tarea hecha en el repo: qué se pidió, qué se cambió, 
 | Ver en EN/DE las vistas que sólo salen con resultados (editor de vídeo, recuperación, cola del Excel) | 06/12 | Sólo pasaron por el script de auditoría |
 
 ---
+
+## 2026-12-07 · Commit de P56 y un solo PR con todos los parches ✅
+
+- **Pedido:** «haz el commit y súbelo y júntalo con los parches que tenemos en la otra conversación».
+- **Qué se buscó:** ninguna otra sesión de la app trata del OCR y en Descargas no hay zips de parches posteriores a P55. En GitHub, las ramas de parches (`actualizacion-v16.0.52-p42-r3` del PR #2, `parche-p52` del PR #3, `interfaz-sencilla`, `limpieza`) ya estaban todas dentro de `parche-p55`; sólo quedan fuera dos ramas viejas de agosto y septiembre (`codex/mejoras-ocr-integrales`, `feature/analizador-excel`), que no se tocaron.
+- **Hecho:** rama `parche-p56` (sale de `parche-p55`), commit `33123a8` con P56, subida a GitHub, y PR #4 hacia `main` con P42 r3 → P56 juntos. Los PR #2 y #3 siguen abiertos.
+- **Comprobado sobre el commit:** `node --test pruebas/*.cjs` 61/61; Python 1807 pasan, 65 fallan (los mismos de la base), 0 nuevos.
+- **Ojo:** el repo en GitHub es público; se revisó que el commit no llevara tokens ni datos personales.
 
 ## 2026-12-06 · Revisión de inglés y alemán (P56) ✅
 

@@ -130,6 +130,11 @@ class MotorEasyOCR:
         self.dispositivo = self.recursos["seleccionado"]
         self.advertencias = [self.recursos["warning"]] if self.recursos.get("warning") else []
         self.modelo_visual = cfg_fase1.get("_modelo_visual_activo")
+        # P08: cuantizar el modelo en CPU acelera pero cuesta precisión (medido: lecturas
+        # de nivel y de número de parte malformadas). Como el objetivo del lote es reducir
+        # el margen de error, el valor por omisión es NO cuantizar; se activa con
+        # `fase1.cuantizar_cpu: true` cuando lo que importa es la velocidad.
+        self.cuantizar_cpu = bool(cfg_fase1.get("cuantizar_cpu", False))
         self._reader_cpu = None
         self._fallos_cuda_consecutivos = 0
         self._exitos_desde_ajuste = 0
@@ -139,7 +144,8 @@ class MotorEasyOCR:
         try:
             self._reader = easyocr.Reader(
                 [self._lang], gpu=gpu, verbose=False,
-                quantize=self.dispositivo == "cpu" and not self.modelo_visual)
+                quantize=self.cuantizar_cpu and self.dispositivo == "cpu"
+                and not self.modelo_visual)
         except Exception as exc:
             if self.dispositivo == "cpu":
                 raise
@@ -149,7 +155,7 @@ class MotorEasyOCR:
             self.dispositivo = "cpu"
             self._reader = easyocr.Reader(
                 [self._lang], gpu=False, verbose=False,
-                quantize=not bool(self.modelo_visual))
+                quantize=self.cuantizar_cpu and not bool(self.modelo_visual))
         self.dispositivo = str(getattr(self._reader, "device", self.dispositivo))
         solicitado_batch = int(rendimiento.get(
             "batch_cpu" if self.dispositivo == "cpu" else "batch_gpu", 1))
@@ -183,7 +189,8 @@ class MotorEasyOCR:
             return self._reader
         if self._reader_cpu is None:
             self._reader_cpu = self._easyocr.Reader(
-                [self._lang], gpu=False, verbose=False, quantize=not bool(self.modelo_visual))
+                [self._lang], gpu=False, verbose=False,
+                quantize=self.cuantizar_cpu and not bool(self.modelo_visual))
             if self.modelo_visual:
                 import torch
                 self._reader_cpu.recognizer.load_state_dict(torch.load(
@@ -1196,7 +1203,15 @@ def _clasificar_informacion_region(texto: str, confianza: float | None = None) -
     digitos = sum(c.isdigit() for c in compacto)
     mayus = any(c.isupper() for c in letras)
     minus = any(c.islower() for c in letras)
-    caso_coherente = not (mayus and minus)
+    # P55 · la coherencia de caso se evalúa por palabra. Sólo es sospechosa una
+    # palabra que mezcla dígitos con mayúsculas y minúsculas ("1CF5Dr"). Una
+    # palabra sólo de letras con caso mixto ("Vu" en "Vu 316/S", lectura típica
+    # de "VW") no convierte en ruido al código que la acompaña; sólo resta puntos.
+    palabras_caso = [t for t in re.split(r"\s+", original) if t]
+    caso_coherente = not any(
+        any(c.isupper() for c in t) and any(c.islower() for c in t) and any(c.isdigit() for c in t)
+        for t in palabras_caso)
+    caso_mixto_leve = bool(caso_coherente and mayus and minus)
     total = max(1, len(compacto))
     permitidos_codigo = sum(bool(re.fullmatch(r"[A-Za-z0-9._/+-]", c)) for c in compacto)
     pureza_codigo = permitidos_codigo / total
@@ -1211,8 +1226,10 @@ def _clasificar_informacion_region(texto: str, confianza: float | None = None) -
 
     mayus_texto = original.upper().replace("−", "-")
     meses = r"JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|ENE|ABR|AGO|DIC"
+    # P55 · una fecha exige año o mes escrito. "3 / 2" o "3/2" (dos números
+    # sueltos) ya no se clasifican como fecha con 90+ puntos.
     patron_fecha = re.compile(
-        rf"(?:^|\b)\d{{1,2}}\s*[/.-]\s*(?:\d{{1,2}}|{meses})(?:\s*[/.-]\s*\d{{2,4}})?(?:\b|$)",
+        rf"(?:^|\b)\d{{1,2}}\s*[/.-]\s*(?:(?:\d{{1,2}}|{meses})\s*[/.-]\s*\d{{2,4}}|(?:{meses}))(?:\b|$)",
         re.IGNORECASE)
     if patron_fecha.search(mayus_texto):
         score = min(98.0, 76.0 + conf * 18.0 + (4.0 if re.search(r"\d{2,4}\s*$", mayus_texto) else 0.0))
@@ -1258,6 +1275,8 @@ def _clasificar_informacion_region(texto: str, confianza: float | None = None) -
         score = 80.0 + conf * 10.0 + min(8.0, len(compacto) * .35)
         if not caso_coherente:
             score -= 25.0
+        elif caso_mixto_leve:
+            score -= 8.0
         return {"tipo_informacion": "codigo", "etiqueta_informacion": "Código alfanumérico probable",
                 "score_informacion": round(min(99.0, score), 2), "es_ruido": False,
                 "razones": ["Letras y números compactos", "Mayúsculas/minúsculas coherentes"],
@@ -1306,6 +1325,10 @@ def _clave_perfil_region(perfil: dict) -> tuple:
     """Ordena utilidad semántica antes que la confianza aislada del OCR."""
     tipo = str(perfil.get("tipo_informacion") or "ruido")
     prioridad = {"codigo": 5, "fecha": 4, "numero": 3, "texto": 2, "ruido": 0}.get(tipo, 1)
+    # P55 · una lectura de 1-2 caracteres ("3", "48") no gana una orientación
+    # por su tipo: queda por debajo de cualquier texto o código más completo.
+    if tipo != "ruido" and 0 < int(perfil.get("longitud") or 0) <= 2:
+        prioridad = 1
     consenso = int(perfil.get("consenso") or 1)
     return (
         int(prioridad),
@@ -1404,11 +1427,37 @@ def _clave_orientacion_region(candidata: dict, usar_base: bool = False) -> tuple
     return (*clave, int(candidata.get("caracteres_base" if usar_base else "caracteres") or 0))
 
 
+def _orientaciones_por_forma(recorte, cfg: dict | None, estrategia: dict | None = None):
+    """P55 · Orientaciones plausibles de una región por su FORMA (None = probar las cuatro).
+
+    CRAFT encierra un renglón a lo largo de su dirección de lectura: una caja claramente más
+    ancha que alta sólo puede leerse a 0° o 180°, y una más alta que ancha a 90° o 270°.
+    Las cajas casi cuadradas (palabras cortas, bloques de varias líneas) siguen probando las
+    cuatro. Una estrategia humana aprendida para la región siempre se conserva.
+    """
+    cfg = cfg or {}
+    if not cfg.get("orientacion_por_forma", True) or recorte is None or not getattr(recorte, "size", 0):
+        return None
+    alto, ancho = recorte.shape[:2]
+    relacion = max(1.2, float(cfg.get("relacion_forma_orientacion", 2.0)))
+    if ancho >= relacion * alto:
+        candidatas = [0, 180]
+    elif alto >= relacion * ancho:
+        candidatas = [90, 270]
+    else:
+        return None
+    base = (estrategia or {}).get("orientacion_base")
+    if (estrategia or {}).get("auto_aplicable") and base is not None and int(base) % 360 not in candidatas:
+        candidatas.append(int(base) % 360)
+    return candidatas
+
+
 def _leer_recorte_orientado(imagen, motor, permitir_giro=True, margen=.08,
                             orientacion_forzada=None, ajuste_fino=True,
                             ajuste_fino_todas=False, angulo_fino_max=15.0,
                             angulo_fino_min=1.25, angulo_fino_extendido_max=30.0,
-                            micro_ajuste_grados=2.0, estrategia_preferida=None):
+                            micro_ajuste_grados=2.0, estrategia_preferida=None,
+                            orientaciones_candidatas=None, salida_temprana=False):
     """Compara orientación cardinal y corrige inclinación fina de la región.
 
     Se mantienen cuatro orientaciones base (0/90/180/270) para no cambiar el
@@ -1453,9 +1502,13 @@ def _leer_recorte_orientado(imagen, motor, permitir_giro=True, margen=.08,
     if orientacion_forzada is not None and orientacion_forzada not in (0,90,180,270):
         raise ValueError("Orientación regional no válida")
 
+    contador_lecturas = [0]          # P55 · lecturas reales del motor en esta región
+
     def leer(vista):
+        contador_lecturas[0] += 1
         lecturas = motor.leer_texto_completo(vista)
         if not lecturas or max(float(l.get("confianza") or 0) for l in lecturas) < .45:
+            contador_lecturas[0] += 1
             alternativa = motor.leer_texto_completo(aplicar_variante(vista, "clahe", {}))
             if _calidad(alternativa) > _calidad(lecturas):
                 lecturas = alternativa
@@ -1466,6 +1519,12 @@ def _leer_recorte_orientado(imagen, motor, permitir_giro=True, margen=.08,
 
     bases = ([orientacion_forzada] if orientacion_forzada is not None else
              [0,90,180,270] if permitir_giro else [0])
+    # P55 · poda por FORMA (sólo la corrida; el editor sigue pidiendo las cuatro): un renglón
+    # horizontal sólo puede leerse a 0°/180° y uno vertical a 90°/270°. Lo decide quien llama.
+    if orientacion_forzada is None and permitir_giro and orientaciones_candidatas:
+        podadas = [int(a) % 360 for a in orientaciones_candidatas if int(a) % 360 in (0, 90, 180, 270)]
+        if podadas:
+            bases = list(dict.fromkeys(podadas))
     candidatas = []
     vistas_base = {}
     for angulo in bases:
@@ -1484,6 +1543,15 @@ def _leer_recorte_orientado(imagen, motor, permitir_giro=True, margen=.08,
             "ajuste_fino_confiable": False, "ajuste_fino_modo": "ninguno",
             "evidencia_geometrica": {},
         })
+        # P55 · salida temprana: un código o fecha claro, con confianza, en la primera
+        # orientación plausible → no se lee la opuesta (180° de un texto bueno es basura).
+        if (salida_temprana and len(bases) > 1 and not congruencia.get("es_ruido")
+                and congruencia.get("tipo_informacion") in {"codigo", "fecha"}
+                and bool(congruencia.get("mayus_minus_coherente", True))
+                and int(congruencia.get("longitud") or 0) >= 4
+                and float(congruencia.get("score_informacion") or 0) >= 85
+                and float(puntuacion) >= 0.80):
+            break
 
     if callable(agregar_consenso):
         agregar_consenso(candidatas, usar_base=True)
@@ -1671,6 +1739,12 @@ def _leer_recorte_orientado(imagen, motor, permitir_giro=True, margen=.08,
         empate_semantico or
         (not perfil_mejor.get("probable_codigo") and
          (mejor["puntuacion_base"] < .60 or len(texto_mejor.replace(" ", "")) <= 2)))
+    # P55 · una orientación guardada por el usuario que sólo produce ruido o un
+    # fragmento de 1-2 caracteres se marca dudosa: el editor ofrece olvidarla en
+    # vez de dejarla forzada para siempre sin aviso.
+    forzada_sospechosa = orientacion_forzada is not None and (
+        bool(perfil_mejor.get("es_ruido")) or len(re.sub(r"\s+", "", texto_mejor)) <= 2)
+    dudosa = bool(dudosa or forzada_sospechosa)
 
     renglones = reconstruir_lineas_texto(mejor["lecturas"])
     matriz_mejor = mejor["matriz_a_original"]
@@ -1727,8 +1801,11 @@ def _leer_recorte_orientado(imagen, motor, permitir_giro=True, margen=.08,
         "ajuste_fino_grados": round(float(mejor["ajuste_fino_grados"]), 3),
         "orientacion_dudosa": dudosa,
         "orientacion_confirmada": orientacion_forzada is not None,
+        "orientacion_forzada_sospechosa": bool(forzada_sospechosa),
         "candidatos_orientacion": candidatos_publicos,
         "puntuaciones": {str(c["grados"]): round(c["puntuacion"],4) for c in candidatas},
+        "orientaciones_probadas": [int(b) for b in bases],
+        "lecturas_ocr": int(contador_lecturas[0]),
     }
 
 
@@ -1855,6 +1932,7 @@ def extraer_texto_empresarial(imagen_path: str, config: dict | None = None,
     lineas = []
     zooms = []
     recortes_log = []
+    lecturas_ocr_total = 0
     inicio_ocr = time.monotonic()
     for caja in cajas:
         x, y, w, h = caja.get("bbox", caja)
@@ -1900,6 +1978,10 @@ def extraer_texto_empresarial(imagen_path: str, config: dict | None = None,
         ajuste_cfg = f1.get("preprocesamiento", {}).get("ajuste_fino_regiones", {})
         estrategia_aprendida = gestor.sugerir_estrategia_ocr(
             imagen_path, (x, y, w, h), [ancho, alto], {})
+        por_forma = globals().get("_orientaciones_por_forma")
+        if not callable(por_forma):               # pruebas que aíslan esta función por AST
+            from ocr_engine import _orientaciones_por_forma as por_forma
+        orientaciones_region = por_forma(preparada, cfg, estrategia_aprendida)
         lecturas, orientacion_region = _leer_recorte_orientado(
             preparada, motor, permitir_giro=True,
             margen=float(cfg.get("margen_orientacion", .08)),
@@ -1910,7 +1992,10 @@ def extraer_texto_empresarial(imagen_path: str, config: dict | None = None,
             angulo_fino_max=float(ajuste_cfg.get("angulo_maximo", 15.0)),
             angulo_fino_extendido_max=float(ajuste_cfg.get("angulo_maximo_extendido", 30.0)),
             micro_ajuste_grados=float(ajuste_cfg.get("micro_ajuste_grados", 2.0)),
-            estrategia_preferida=estrategia_aprendida)
+            estrategia_preferida=estrategia_aprendida,
+            orientaciones_candidatas=orientaciones_region,
+            salida_temprana=bool(cfg.get("salida_temprana_orientacion", True)))
+        lecturas_ocr_total += int(orientacion_region.get("lecturas_ocr") or 0)
         recortes_log[-1].update(orientacion_region)
         if estrategia_aprendida:
             recortes_log[-1]["estrategia_ocr_aprendida"] = estrategia_aprendida
@@ -1972,6 +2057,7 @@ def extraer_texto_empresarial(imagen_path: str, config: dict | None = None,
             "numero_regiones": len(cajas), "zoom_aplicado": round(max(zooms or [1.0]), 3),
             "intentos_ocr": intentos, "qrs": qrs, "recortes": recortes_log,
             "orientaciones_regionales_usadas": preferencias_regionales,
+            "lecturas_ocr_total": lecturas_ocr_total,
             "huella_imagen": huella_imagen,
             "modelo_visual_version": ((getattr(motor, "modelo_visual", None) or {}).get("version")),
             "advertencias_motor": list(getattr(motor, "advertencias", []))}

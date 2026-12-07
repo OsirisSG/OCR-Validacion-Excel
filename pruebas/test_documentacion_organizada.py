@@ -10,9 +10,17 @@ RAIZ = Path(__file__).resolve().parents[1]
 def test_raiz_conserva_solo_readme_y_txt_funcionales():
     # V15.9.2 (C6): AGENTS.md debe vivir en la raíz para que Codex lo descubra.
     archivos_md = sorted(p.name for p in RAIZ.glob('*.md'))
-    assert archivos_md == ['AGENTS.md', 'README.md']
+    # P42 pidió conservar el paquete diagnóstico; desde el 17/11/2026 vive en
+    # docs/historial/raiz_p42/ (se movió, no se borró) para dejar la raíz limpia.
+    originales_md = set()
+    originales_txt = {'LEEME_DIAGNOSTICO_SEMAFORO_V16.txt'}     # va junto a DIAGNOSTICO_SEMAFORO_V16.bat
+    historial = RAIZ / 'docs' / 'historial' / 'raiz_p42'
+    for nombre in ('ESTADO_ACTUALIZACION_P42_r3.md', 'README_R8.md', 'MANIFEST_SHA256_R8.txt',
+                   'versionV16_0_52_P42_r3.xlsx', 'LEEME.md'):
+        assert (historial / nombre).is_file(), nombre
+    assert set(archivos_md) == {'AGENTS.md', 'README.md'} | originales_md
     for p in RAIZ.glob('*.txt'):
-        assert p.name == 'VERSION.txt' or p.name.startswith('requirements')
+        assert p.name == 'VERSION.txt' or p.name.startswith('requirements') or p.name in originales_txt
     assert (RAIZ / 'VERSION.txt').is_file()
     assert (RAIZ / 'requirements.txt').is_file()
     assert (RAIZ / 'requirements-complete.txt').is_file()

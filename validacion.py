@@ -47,6 +47,7 @@ from flujo_empresarial import (BaseConocimiento, CAMPOS_REQUERIDOS_DEFAULT,
                                extraer_candidatos_texto)
 from ocr_engine import cargar_imagen, extraer_texto, extraer_texto_empresarial
 from utilidades.persistencia import escribir_json_seguro
+from utilidades.protocolo_identidad import candidatos_desde_barra
 from utilidades.persistencia_documento import persistir_documento_completo
 
 _RE_TOKEN_CODIGO = re.compile(r"^([A-Za-z]+)(\d+)$")
@@ -214,8 +215,13 @@ def validar_lote(ruta_estructura: str | Path | None = None,
                  al_imagen: Callable[[int, int, str, float | None], None] | None = None,
                  control: Callable[[], None] | None = None,
                  casos_omitidos: set[str] | None = None,
-                 ejecucion_id_aprendizaje: str | None = None) -> dict:
+                 ejecucion_id_aprendizaje: str | None = None,
+                 contenido: str = "todo") -> dict:
     """
+    P43: ``contenido`` faltaba en la firma y la línea siguiente lo usaba → UnboundLocalError
+    en TODA corrida legacy (pyflakes: undefined name). Ahora es un parámetro con el mismo valor
+    por defecto que el perfil empresarial.
+
     Recorre las carpetas hoja de la estructura detectada, valida cada una y
     serializa validacion_resultados.json. Retorna la estructura completa
     (no imprime; el CLI se encarga de eso).
@@ -342,6 +348,49 @@ def _imagenes_legacy_caso(caso: dict) -> list[dict]:
             if p.is_file() and p.suffix.lower() in EXTENSIONES_IMAGEN]
 
 
+class EstimadorRestante:
+    """P55 · Tiempo restante con medianas separadas para fotos nuevas, fotos en caché y vídeos.
+
+    Lo que queda por hacer se estima con la mediana de los elementos NUEVOS de su tipo (lo
+    que aún no está en caché es lo normal al avanzar). Mientras no haya muestras de un tipo
+    se usa la estimación anterior (una sola mediana) para no inventar un número.
+    """
+
+    def __init__(self, total_fotos: int, total_videos: int, muestras: int = 15, total_casos: int = 0):
+        self.total = {"foto": int(total_fotos), "video": int(total_videos)}
+        self.hechas = {"foto": 0, "video": 0}
+        self.duraciones = {t: deque(maxlen=muestras) for t in ("foto", "video", "foto_cache", "video_cache")}
+        self.total_casos, self.casos_hechos = int(total_casos), 0
+        self.etapas_caso: deque[float] = deque(maxlen=muestras)
+
+    def registrar_caso(self, segundos: float) -> None:
+        self.casos_hechos += 1
+        if segundos >= 0.5:                      # un caso que salió de caché no representa a los demás
+            self.etapas_caso.append(float(segundos))
+
+    def registrar(self, tipo: str, segundos: float) -> None:
+        base = "video" if tipo.startswith("video") else "foto"
+        self.hechas[base] += 1
+        self.duraciones[tipo].append(max(0.001, float(segundos)))
+
+    def restante(self, estimacion_anterior: float) -> float:
+        total = 0.0
+        for tipo in ("foto", "video"):
+            faltan = max(0, self.total[tipo] - self.hechas[tipo])
+            if not faltan:
+                continue
+            nuevas = self.duraciones[tipo]
+            if len(nuevas) >= 2:
+                total += statistics.median(nuevas) * faltan
+            else:
+                return float(estimacion_anterior)
+        # El caso en curso todavía tiene sus etapas posteriores pendientes.
+        casos_restantes = max(0, self.total_casos - self.casos_hechos)
+        if casos_restantes and self.etapas_caso:
+            total += statistics.median(self.etapas_caso) * casos_restantes
+        return total
+
+
 def _fila_empresarial_parcial(caso: dict, evidencias: list[dict],
                               imagenes: list[dict], trazabilidad: list[dict],
                               progreso: dict, cfg_emp: dict,
@@ -393,9 +442,37 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
                              zoom_forzado: float | None = None,
                              al_caso: Callable[[dict], None] | None = None,
                              ejecucion_id_aprendizaje: str | None = None,
-                             contenido: str = "todo") -> dict:
-    """Procesa todos los casos empresariales y consolida una sola salida por ID."""
+                             contenido: str = "todo",
+                             dir_corrida: str | Path | None = None,
+                             fabrica_lector_tablero: Callable[[], object] | None = None,
+                             lector_overlay: Callable[[str], dict] | None = None,
+                             lector_modulo: object | None = None) -> dict:
+    """Procesa todos los casos empresariales y consolida una sola salida por ID.
+
+    P43: ``dir_corrida`` es el directorio ÚNICO de artefactos de esta ejecución (recortes del
+    tablero, informes). Si no se da y el tablero P42 está activo, se crea uno nuevo con
+    ``tempfile.mkdtemp`` bajo ``.cache_ocr/corridas``; nunca se reutiliza el de otra corrida.
+    ``fabrica_lector_tablero`` sólo existe para inyectar un lector sintético en pruebas.
+    """
     config = config or cargar_config()
+    from tablero_integracion import CacheLecturasP42, OpcionesTablero
+    opciones_tablero = OpcionesTablero.desde_config(config)
+    cfg_emp_ini = config.get("empresarial", {}) or {}
+    cache_tablero = None
+    # la caché sólo vale para el lector REAL: un lector inyectado (pruebas/simulación) no se cachea
+    if ((opciones_tablero.activar or (cfg_emp_ini.get("overlay_video") or {}).get("activar"))
+            and opciones_tablero.cache and fabrica_lector_tablero is None):
+        try:
+            cache_tablero = CacheLecturasP42(opciones_tablero.ruta_cache or
+                                             RAIZ_PROYECTO / ".cache_ocr" / "tablero_p42.sqlite3")
+        except Exception:                                  # noqa: BLE001
+            cache_tablero = None                           # sin caché: sólo más lento
+    if opciones_tablero.activar and dir_corrida is None:
+        import tempfile
+        base_corridas = RAIZ_PROYECTO / ".cache_ocr" / "corridas"
+        base_corridas.mkdir(parents=True, exist_ok=True)
+        dir_corrida = tempfile.mkdtemp(prefix=f"corrida_{str(ejecucion_id_aprendizaje or 'manual')[:12]}_",
+                                       dir=str(base_corridas))
     if roi_manual:
         config = deepcopy(config)
         config.setdefault("ocr", {}).setdefault("roi_manual", {})
@@ -418,6 +495,15 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
          "normalizacion": config.get("normalizacion", {}),
          "modelo_correccion": (estado_modelos.get("modelo_activo") or {}).get("version"),
          "modelo_visual": (estado_modelos.get("modelo_visual_activo") or {}).get("version")})
+    # P55 · filtro visual previo: compara cada foto con ejemplos útiles / sin datos ANTES del
+    # OCR minucioso. Nunca se aplica al reprocesar imágenes concretas ni al reintentar errores.
+    from utilidades.filtro_visual import FiltroVisual
+    _cfg_filtro = deepcopy(config)
+    _cfg_filtro.setdefault("empresarial", {}).setdefault("filtro_visual", {}).setdefault(
+        "archivo", str(Path(cache.ruta).with_name("filtro_visual.json")))
+    filtro_visual = FiltroVisual(_cfg_filtro, RAIZ_PROYECTO)
+    if imagenes_filtradas or solo_errores:
+        filtro_visual.modo = "desactivado"
     conocimiento = BaseConocimiento(
         RAIZ_PROYECTO / cfg_emp.get("base_conocimiento", "base_conocimiento.json"),
         cfg_emp.get("reglas_minimo_ids", 3), cfg_emp.get("reglas_consenso_minimo", 0.90))
@@ -512,14 +598,22 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
     control = control_actualizado
     inicio = time.monotonic()
     total_imagenes = 0
+    total_fotos_eta = total_videos_eta = 0
     for c in casos:
         if contenido != "videos":
-            total_imagenes += (len(c.get("fotos", [])) if c.get("estructura_valida")
-                               else len(_imagenes_legacy_caso(c)))
+            n_fotos = (len(c.get("fotos", [])) if c.get("estructura_valida")
+                       else len(_imagenes_legacy_caso(c)))
+            total_imagenes += n_fotos
+            total_fotos_eta += n_fotos
         if contenido != "fotos":
             total_imagenes += len(c.get("videos") or [])
+            total_videos_eta += len(c.get("videos") or [])
     procesadas = 0
     duraciones: deque[float] = deque(maxlen=12)
+    # P55 · tiempo restante por TIPO: una foto leída de la caché tarda milisegundos, una foto
+    # nueva segundos y un vídeo mucho más. Mezclarlos en una sola mediana disparaba la
+    # estimación justo al salir de carpetas ya leídas (o la hundía mientras duraba la caché).
+    eta_tipos = EstimadorRestante(total_fotos_eta, total_videos_eta, total_casos=len(casos))
     anterior = inicio
 
     def persistir(parcial: bool) -> dict:
@@ -560,6 +654,12 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
     rendimiento = config.get("fase1", {}).get("rendimiento", {})
     preparador = None
     gestor_recursos = None
+    # P55 · segundos acumulados por etapa añadida en P43-P52 (tablero, módulo,
+    # overlay) y por el OCR genérico; se devuelve en la salida del lote para ver
+    # qué parte de la corrida pesa más. Sólo se mide; no cambia el resultado.
+    tiempos_etapas: dict[str, float] = defaultdict(float)
+    # P55 · firmas visuales de fotos donde apareció el tablero en carpetas ANTERIORES de la corrida
+    referencias_tablero_lote: list[dict] = []
     if rendimiento.get("prefetch_cpu", False):
         from gestor_recursos import obtener_gestor_recursos
         from orquestador_ocr import PreparadorImagenes
@@ -576,9 +676,9 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
 
     cache_anticipada: dict[str, tuple[dict | None, dict | None, bool]] = {}
 
-    def resolver_preexistente(ruta: str) -> tuple[dict | None, dict | None, bool]:
+    def resolver_preexistente(ruta: str, forzar: bool = False) -> tuple[dict | None, dict | None, bool]:
         """Resuelve revisión/caché antes de gastar CPU en decodificar una imagen."""
-        revision_sin_datos = gestor_aprendizaje.imagen_sin_datos(ruta)
+        revision_sin_datos = gestor_aprendizaje.sin_datos_que_salta_ocr(ruta)  # P47
         if revision_sin_datos:
             return ({"imagen": ruta, "tokens": [], "lineas_texto": [],
                      "texto_completo": "", "estado_imagen": "revisada_sin_datos",
@@ -602,6 +702,10 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
                 (resultado.get("error") or str(resultado.get("estado_imagen", "")).startswith("error"))):
             resultado = None
             desde_cache = False
+        if resultado is None and not forzar and filtro_visual.activo:
+            evaluacion = filtro_visual.evaluar(ruta)
+            if filtro_visual.omitir(evaluacion):
+                return filtro_visual.resultado_omitido(ruta, evaluacion), None, False
         return resultado, None, desde_cache
 
     for indice, caso in enumerate(casos, start=1):
@@ -648,17 +752,33 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
             con_texto = int((previo.get("progreso") or {}).get("con_texto") or 0)
             sin_texto = int((previo.get("progreso") or {}).get("sin_texto") or 0)
             errores = int((previo.get("progreso") or {}).get("errores") or 0)
-        for posicion_foto, foto in enumerate(fotos):
+        cola_fotos = list(fotos)
+        omitidas_filtro: list[tuple[dict, dict]] = []
+        rescate = {"inicio": None, "agotado": False, "rescatadas": 0}
+        for posicion_foto, foto in enumerate(cola_fotos):
             if control:
                 control()
             ruta = foto["ruta"]
+            es_rescate = bool(foto.get("_rescate_filtro"))
+            if es_rescate:
+                # P55 · rescate: la foto omitida por el filtro se analiza completa y su registro
+                # de «omitida» se sustituye (no se duplica ni cuenta dos veces en el progreso).
+                if rescate["inicio"] is None:
+                    rescate["inicio"] = time.monotonic()
+                elif time.monotonic() - rescate["inicio"] > filtro_visual.rescate_s:
+                    rescate["agotado"] = True
+                    continue
+                trazabilidad[:] = [t for t in trazabilidad if t.get("ruta_absoluta") != ruta]
+                imagenes_salida[:] = [i for i in imagenes_salida if i.get("ruta") != ruta]
+                rescate["rescatadas"] += 1
+                filtro_visual.contador["rescatadas"] += 1
             # Si la revisión/aprendizaje cambió desde que se anticipó esta ruta,
             # se invalida la decisión de caché; la imagen decodificada sigue siendo reutilizable.
-            if ruta in cache_anticipada and not conocimiento_actualizado:
+            if ruta in cache_anticipada and not conocimiento_actualizado and not es_rescate:
                 resultado, revision_sin_datos, desde_cache = cache_anticipada.pop(ruta)
             else:
                 cache_anticipada.pop(ruta, None)
-                resultado, revision_sin_datos, desde_cache = resolver_preexistente(ruta)
+                resultado, revision_sin_datos, desde_cache = resolver_preexistente(ruta, forzar=es_rescate)
             estado_cache = "revision_manual" if revision_sin_datos else (
                 "leida" if desde_cache else "omitida")
             if resultado is None:
@@ -672,7 +792,7 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
                     admitidas = 0
                     inspeccionadas = 0
                     max_inspeccion = max(cola_preparacion, workers_preparacion * 4)
-                    for siguiente in fotos[posicion_foto + 1:]:
+                    for siguiente in cola_fotos[posicion_foto + 1:]:
                         if admitidas >= workers_preparacion or inspeccionadas >= max_inspeccion:
                             break
                         inspeccionadas += 1
@@ -737,6 +857,19 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
                                 "mensaje": "No se pudo confirmar la escritura del caché; se reintentará."})
             resultado = gestor_aprendizaje.filtrar_no_texto(resultado, ruta)
             inicio_validacion_post = time.monotonic()
+            omitida_por_filtro = resultado.get("estado_imagen") == "omitida_por_filtro_visual"
+            if omitida_por_filtro:
+                omitidas_filtro.append((foto, dict(resultado.get("filtro_visual") or {})))
+                filtro_visual.contador["omitidas"] += 1
+                tiempos_etapas["imagenes_omitidas_filtro"] += 1
+            elif not desde_cache:
+                for _clave, _campo in (("ocr_generico", "tiempo_ocr_seg"),
+                                       ("deteccion_generica", "tiempo_deteccion_seg")):
+                    if isinstance(resultado.get(_campo), (int, float)):
+                        tiempos_etapas[_clave] += float(resultado[_campo])
+                tiempos_etapas["imagenes_ocr_nuevas"] += 1
+            else:
+                tiempos_etapas["imagenes_desde_cache"] += 1
             if gestor_recursos and not desde_cache:
                 td = resultado.get("tiempo_deteccion_seg")
                 tocr = resultado.get("tiempo_ocr_seg")
@@ -761,7 +894,9 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
                     "imagen": Path(ruta).name,
                     "mensaje": "Hay regiones cuya orientación requiere confirmación humana."})
             estado_imagen = resultado.get("estado_imagen", "procesada_con_texto")
-            if estado_imagen in {"procesada_con_texto", "procesada_con_qr"}:
+            if omitida_por_filtro:
+                pass                                  # ni texto ni error: se informa aparte
+            elif estado_imagen in {"procesada_con_texto", "procesada_con_qr"}:
                 con_texto += 1
             elif estado_imagen in {"descartada_sin_texto", "revisada_sin_datos"}:
                 sin_texto += 1
@@ -782,6 +917,10 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
                             "perfil_extraccion": cfg_emp.get("perfil_extraccion") or {},
                             "version_procesamiento": "v8"}
             evidencias.extend(extraer_candidatos_texto(
+                resultado.get("texto_completo", ""), foto_contexto, contexto_caso))
+            # P05: la barra de estado quemada en el vídeo (si la hay) también vota.
+            # Es texto renderizado y trae versión, temperatura e inflador juntos.
+            evidencias.extend(candidatos_desde_barra(
                 resultado.get("texto_completo", ""), foto_contexto, contexto_caso))
             evidencias.extend(evidencias_desde_qr(
                 resultado.get("qrs", []), foto_contexto,
@@ -804,6 +943,12 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
             qrs_foto = resultado.get("qrs", [])
             evidencias_foto = [e for e in evidencias
                                if e.get("imagen") == foto.get("ruta_relativa")]
+            if (not omitida_por_filtro and not revision_sin_datos
+                    and estado_imagen in {"procesada_con_texto", "procesada_con_qr", "descartada_sin_texto"}):
+                filtro_visual.contador["analizadas"] += 1
+                filtro_visual.aprender(ruta, util=bool(qrs_foto) or any(
+                    not str(e.get("clave") or "_").startswith("_") and e.get("fuente") != "ruta_carpeta"
+                    for e in evidencias_foto))
             trazabilidad.append({
                 "test_number": caso.get("metadata_ruta", {}).get("test_number"),
                 "tipo_st": caso.get("tipo_st"),
@@ -848,7 +993,9 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
             if gestor_recursos:
                 gestor_recursos.registrar_etapa(
                     "validacion_post_ocr", time.monotonic() - inicio_validacion_post)
-            procesadas += 1
+            if not es_rescate:
+                procesadas += 1
+                eta_tipos.registrar("foto_cache" if desde_cache else "foto", time.monotonic() - anterior)
             if gestor_recursos:
                 gestor_recursos.registrar_completada()
             caso["progreso"] = {
@@ -875,8 +1022,30 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
             duraciones.append(max(0.001, ahora_monotonic - anterior))
             anterior = ahora_monotonic
             if al_imagen:
-                eta = statistics.median(duraciones) * max(total_imagenes - procesadas, 0)
+                eta = eta_tipos.restante(statistics.median(duraciones) * max(total_imagenes - procesadas, 0))
                 al_imagen(procesadas, total_imagenes, ruta, round(eta, 1))
+            if (posicion_foto == len(fotos) - 1 and omitidas_filtro
+                    and filtro_visual.faltan_campos(evidencias)):
+                # P55 · «si hay dudas, continuamos»: a la carpeta le falta un dato que suele estar
+                # en fotos → se analizan las omitidas, primero las más parecidas a fotos útiles.
+                for omitida, _ in sorted(omitidas_filtro, key=lambda par: -float(par[1].get("util") or 0)):
+                    cola_fotos.append({**omitida, "_rescate_filtro": True})
+
+        if omitidas_filtro:
+            faltantes_filtro = sorted(filtro_visual.faltan_campos(evidencias))
+            sin_rescatar = len(omitidas_filtro) - rescate["rescatadas"]
+            alertas.append({
+                "codigo": "FILTRO_VISUAL", "nivel": "info" if not faltantes_filtro else "warning",
+                "mensaje": (f"Filtro visual: {len(omitidas_filtro)} foto(s) parecidas a fotos sin datos no se "
+                            f"analizaron a fondo al principio; {rescate['rescatadas']} se rescataron porque faltaba "
+                            "algún dato" + (f" ({sin_rescatar} siguen sin analizar"
+                                            + (", se acabó el tiempo de rescate" if rescate["agotado"] else "")
+                                            + ")" if sin_rescatar else "")
+                            + (f". No encontrado en las fotos: {', '.join(faltantes_filtro)}" if faltantes_filtro else "")
+                            + ".")})
+            caso["filtro_visual"] = {"omitidas": len(omitidas_filtro), "rescatadas": rescate["rescatadas"],
+                                     "rescate_agotado": rescate["agotado"], "no_encontrado": faltantes_filtro}
+        filtro_visual.guardar()
 
         if videos:
             from video_airbag import analizar_video, consenso_videos, evidencia_apertura_desde_consenso
@@ -894,13 +1063,15 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
                 analisis_video["id"] = hashlib.sha256(str(video.get("ruta") or "").encode()).hexdigest()[:16]
                 videos_salida.append(analisis_video)
                 procesadas += 1
+                eta_tipos.registrar("video_cache" if analisis_video.get("desde_cache") else "video",
+                                    time.monotonic() - anterior)
                 if gestor_recursos:
                     gestor_recursos.registrar_completada()
                 if al_imagen:
                     ahora_monotonic = time.monotonic()
                     duraciones.append(max(0.001, ahora_monotonic - anterior))
                     anterior = ahora_monotonic
-                    eta = statistics.median(duraciones) * max(total_imagenes - procesadas, 0)
+                    eta = eta_tipos.restante(statistics.median(duraciones) * max(total_imagenes - procesadas, 0))
                     al_imagen(procesadas, total_imagenes, str(video.get("ruta") or ""), round(eta, 1))
             video_consenso = consenso_videos(videos_salida, config)
             evidencia_video = evidencia_apertura_desde_consenso(caso, video_consenso)
@@ -915,6 +1086,119 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
                                 f"{video_consenso.get('total_validos', 0)}."),
                 })
 
+        # P43 · el TABLERO entra en la corrida normal ANTES de consolidar. Hasta V16.0.52 ningún
+        # candidato `dashboard_*` especializado llegaba aquí: la lectura P42 vivía sólo en
+        # herramientas sueltas y su JSON no volvía al flujo (Trazabilidad FE.z: 0 filas dashboard).
+        resultado_tablero = None
+        inicio_etapas_caso = time.monotonic()
+        if opciones_tablero.activar and contenido != "videos":
+            from tablero_integracion import ejecutar_seguro, lecturas_desde_ocr_generico, CAMPOS as CAMPOS_TABLERO
+            # P44 · lo que el OCR genérico ya leyó de la etiqueta del tablero entra al cierre P42
+            # (una sola autoridad para dashboard_*); el candidato genérico queda como traza.
+            textos_por_foto = {str(t.get("ruta_relativa")): str(t.get("texto_crudo") or "")
+                               for t in trazabilidad}
+            genericos = [e for e in evidencias if e.get("clave") in CAMPOS_TABLERO
+                         and e.get("fuente") == "ocr" and not e.get("confirmacion_manual")]
+            for evidencia in genericos:
+                evidencia["requiere_confirmacion_manual"] = True
+                evidencia["absorbida_por_tablero_p42"] = True
+            prioridad = {ruta: (2 if re.search(r"N\s*/\s*P\s*[:.]|\d{1,2}[/.]\d{1,2}[/.]\d{2,4}", texto)
+                                else 1 if re.search(r"\d", texto) else 0)
+                         for ruta, texto in textos_por_foto.items()}
+            inicio_etapa_tablero = time.monotonic()
+            resultado_tablero = ejecutar_seguro(
+                caso, fotos, opciones_tablero, dir_corrida=dir_corrida,
+                fabrica_lector=fabrica_lector_tablero, control=control,
+                lecturas_genericas=lecturas_desde_ocr_generico(genericos, textos_por_foto),
+                prioridad_segunda=prioridad, cache=cache_tablero, textos_por_foto=textos_por_foto,
+                referencias_lote=referencias_tablero_lote)
+            # P55 · tiempo por etapa nueva (P43-P52) visible en metricas_rendimiento.
+            tiempos_etapas["tablero_p42"] += time.monotonic() - inicio_etapa_tablero
+            if gestor_recursos:
+                gestor_recursos.registrar_etapa("tablero_p42", time.monotonic() - inicio_etapa_tablero)
+            evidencias.extend(resultado_tablero["candidatos"])
+            alertas.extend(resultado_tablero.get("alertas") or [])
+        elif opciones_tablero.activar and contenido == "videos" and previo:
+            # modo sólo-vídeos: los candidatos del tablero de la corrida anterior se conservan
+            # (regla de los modos selectivos) pero NO en silencio: quedan marcados y avisados.
+            reutilizados = [e for e in evidencias if e.get("fuente") == "tablero_p42"]
+            for evidencia in reutilizados:
+                evidencia["reutilizado_de_ejecucion_anterior"] = True
+            if reutilizados:
+                alertas.append({"codigo": "TABLERO_P42_REUTILIZADO", "nivel": "warning",
+                                "mensaje": (f"Modo sólo vídeos: {len(reutilizados)} lectura(s) del "
+                                            "tablero vienen de la ejecución anterior; no se "
+                                            "volvieron a leer.")})
+
+        # P49 · etiqueta del MÓDULO con su lector dedicado (RapidOCR por líneas + estampa), sólo
+        # en las fotos cuyo texto genérico ya muestra ganchos de esa etiqueta (VW AG, Airbag
+        # Module, Autoliv/Dachau, ZRZ, 2GJ 880…). Sus valores entran como evidencia normal.
+        cfg_modulo = cfg_emp.get("etiqueta_modulo") or {}
+        resultado_modulo = None
+        if cfg_modulo.get("activar", False) and contenido != "videos":
+            from modulo_integracion import procesar_caso_modulo
+            textos_modulo = {str(t.get("ruta_relativa")): str(t.get("texto_crudo") or "")
+                             for t in trazabilidad}
+            # sin try: los errores por foto ya los recoge `procesar_caso_modulo`; pausa y
+            # cancelación (`control`) deben subir tal cual
+            inicio_etapa_modulo = time.monotonic()
+            resultado_modulo = procesar_caso_modulo(
+                caso, fotos, textos_modulo, maximo_fotos=int(cfg_modulo.get("maximo_fotos", 6)),
+                maximo_rescate=int(cfg_modulo.get("maximo_fotos_rescate", 6)),
+                lector=lector_modulo, cache=cache_tablero if lector_modulo is None else None,
+                control=control)
+            tiempos_etapas["etiqueta_modulo"] += time.monotonic() - inicio_etapa_modulo
+            if gestor_recursos:
+                gestor_recursos.registrar_etapa("etiqueta_modulo", time.monotonic() - inicio_etapa_modulo)
+            evidencias.extend(resultado_modulo["candidatos"])
+            alertas.extend(resultado_modulo["alertas"])
+
+        # P46 · el overlay de los vídeos (pie «… EDAG Mex BMG 19 JUN 25 …» y cabecera «EDAG
+        # Testlab») entra a la corrida normal: fecha de prueba, lugar, número y motivo propuesto.
+        cfg_overlay = cfg_emp.get("overlay_video") or {}
+        if videos and cfg_overlay.get("activar", False):
+            from video_overlay import candidatos_overlay, leer_overlay
+            lectura_video = lector_overlay
+            if lectura_video is None:
+                try:
+                    from utilidades import codigos_modulo as _CM
+                    _motor_overlay = _CM.motor_compartido()
+                    lectura_video = lambda ruta_video: leer_overlay(  # noqa: E731
+                        ruta_video, _motor_overlay, int(cfg_overlay.get("muestras", 3)))
+                except Exception as exc:                      # noqa: BLE001
+                    alertas.append({"codigo": "OVERLAY_OCR_NO_DISPONIBLE", "nivel": "warning",
+                                    "mensaje": f"Overlay del vídeo sin leer: {type(exc).__name__}: {exc}"[:240]})
+            if lectura_video is not None:
+                inicio_etapa_overlay = time.monotonic()
+                lecturas_overlay = []
+                for video in videos[:int(cfg_overlay.get("maximo_videos", 4))]:
+                    if control:
+                        control()
+                    try:
+                        clave_cache = (CacheLecturasP42.huella_archivo(video["ruta"])
+                                       if cache_tablero is not None and lector_overlay is None else None)
+                        lectura = cache_tablero.obtener(clave_cache, "overlay2") if clave_cache else None
+                        if lectura is None:
+                            lectura = lectura_video(video["ruta"])
+                            if clave_cache:
+                                cache_tablero.guardar(clave_cache, "overlay2", lectura)
+                    except Exception as exc:                  # noqa: BLE001
+                        alertas.append({"codigo": "OVERLAY_ERROR", "nivel": "warning",
+                                        "imagen": Path(str(video.get("ruta"))).name,
+                                        "mensaje": f"{type(exc).__name__}: {exc}"[:240]})
+                        continue
+                    lecturas_overlay.append({"video": video.get("ruta_relativa") or video.get("ruta"),
+                                             **{k: lectura.get(k) for k in ("votos", "fotogramas", "textos")}})
+                    evidencias.extend(candidatos_overlay(caso, video, lectura))
+                caso["overlay_video"] = lecturas_overlay
+                tiempos_etapas["overlay_video"] += time.monotonic() - inicio_etapa_overlay
+                if gestor_recursos:
+                    gestor_recursos.registrar_etapa("overlay_video", time.monotonic() - inicio_etapa_overlay)
+
+        # P55 · el tiempo de tablero/módulo/overlay de ESTE caso entra a la estimación por
+        # carpeta y no se carga a la duración de la primera foto del caso siguiente.
+        eta_tipos.registrar_caso(time.monotonic() - inicio_etapas_caso)
+        anterior = time.monotonic()
         recuperacion_cache = cache.recuperar_pendientes()
         fallos_cache = [item for item in recuperacion_cache
                         if item.get("estado") == "error_cache"]
@@ -927,7 +1211,8 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
             caso, evidencias,
             requeridos=set(cfg_emp.get("campos_requeridos") or CAMPOS_REQUERIDOS_DEFAULT),
             reglas_confirmadas=conocimiento.confirmadas(),
-            claves=cfg_emp.get("claves_plantilla") or CLAVES_PLANTILLA)
+            claves=cfg_emp.get("claves_plantilla") or CLAVES_PLANTILLA,
+            perfil=cfg_emp.get("perfil_extraccion") or {})
         correcciones_manual_campos = deepcopy(previo.get("correcciones_manual_campos", {}))
         for clave, correccion in correcciones_manual_campos.items():
             if clave not in consolidado["campos"] or not correccion.get("valor"):
@@ -950,6 +1235,29 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
             elif not conflicto_ruta:
                 consolidado["conflictos"] = [
                     campo for campo in consolidado["conflictos"] if campo != clave]
+        # P49 · CONSTANTES DEL PROYECTO (decisión del usuario 12/11: FORVIA y apertura láser).
+        # Sólo en celdas sin lectura; quedan marcadas «constante_proyecto · pendiente» en la
+        # Trazabilidad. PENDIENTE: sustituir por una lectura real (no se infieren del Book).
+        for clave_constante, valor_constante in (cfg_emp.get("constantes_proyecto") or {}).items():
+            campo_constante = consolidado["campos"].get(clave_constante)
+            if valor_constante in (None, "") or (campo_constante or {}).get("valor") not in (None, ""):
+                continue
+            consolidado["campos"][clave_constante] = {
+                "valor": valor_constante, "estado": "constante_proyecto", "fuente": "constante_proyecto",
+                "confianza": None, "inferido": True, "requiere_revision": False,
+                "pendiente": "constante fijada en config.yaml; sustituir por lectura real"}
+            consolidado["campos_faltantes"] = [c for c in consolidado["campos_faltantes"] if c != clave_constante]
+            consolidado["candidatos"].append({
+                "proyecto": caso.get("project_id"), "etapa": caso.get("tipo_st"), "caso": caso.get("case_key"),
+                "componente": "por_identificar", "clave": clave_constante,
+                "valor_original": valor_constante, "valor_normalizado": valor_constante,
+                "fuente": "constante_proyecto", "imagen": None, "regla_aplicada": "constante_config_pendiente",
+                "confirmacion_manual": False, "estado_p42": "constante_pendiente",
+                "motivo_p42": "PENDIENTE: valor fijo de config.yaml (empresarial.constantes_proyecto), no leído"})
+        if resultado_tablero is not None:
+            from tablero_integracion import anotar_consolidado, dudas_finales
+            anotar_consolidado(consolidado["campos"], resultado_tablero)
+            resultado_tablero["dudas"] = dudas_finales(caso, resultado_tablero, consolidado["campos"])
         consolidado["requiere_revision"] = bool(
             any(a.get("codigo") == "ORIENTACION_DUDOSA" for a in alertas) or
             consolidado["conflictos"] or any(
@@ -1026,6 +1334,16 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
             }],
             "historial_acciones": deepcopy(previo.get("historial_acciones") or []),
         }
+        if caso.get("overlay_video") is not None:
+            fila["overlay_video"] = caso["overlay_video"]
+        if caso.get("filtro_visual"):
+            fila["filtro_visual"] = caso["filtro_visual"]          # P55 · omitidas / rescatadas
+        if resultado_modulo is not None:
+            fila["etiqueta_modulo"] = {k: v for k, v in resultado_modulo.items() if k != "candidatos"}
+        if resultado_tablero is not None:
+            # lecturas completas (con recortes) para auditoría; los candidatos ya están arriba
+            fila["tablero_p42"] = {k: v for k, v in resultado_tablero.items() if k != "candidatos"}
+            fila["dir_corrida"] = str(dir_corrida) if dir_corrida else None
         from maximos_video import incorporar_maximos
         incorporar_maximos(fila)
         resultados.append(fila)
@@ -1045,6 +1363,16 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
         preparador.cerrar(cancelar=False)
     propuestas = conocimiento.proponer([*resultados_previos, *resultados])
     salida = persistir(parcial=False)
+    salida["tiempos_etapas_seg"] = {k: round(v, 2) for k, v in tiempos_etapas.items()}
+    if cache_tablero is not None:
+        cache_tablero.cerrar()
+    if opciones_tablero.activar and dir_corrida:
+        from tablero_integracion import escribir_informe
+        try:
+            salida["informe_tablero_p42"] = escribir_informe(dir_corrida, resultados)
+        except OSError as exc:
+            advertencias_persistencia.append(f"informe del tablero no escrito: {exc}")
+        salida["dir_corrida"] = str(dir_corrida)
     salida.update({
         "archivo_salida": str(destino), "base_conocimiento": str(conocimiento.ruta),
         "reglas_propuestas": propuestas,
@@ -1063,6 +1391,25 @@ def validar_lote_empresarial(ruta_estructura: str | Path, config: dict | None = 
             "reglas_propuestas": len(propuestas),
         },
     })
+    # P50 · decisiones con evidencia de varias fuentes / varios casos (nivel por estampa y
+    # nomenclatura ##S/##K, consenso de lote del tablero, proveedor por N/P, motivo pie+libro).
+    if (cfg_emp_ini.get("decisiones_lote") or {}).get("activar", True):
+        try:
+            from decisiones_lote import aplicar as aplicar_decisiones_lote
+            from utilidades.vocabulario_libro import rutas_configuradas, vocabulario
+            salida["decisiones_lote"] = aplicar_decisiones_lote(
+                salida.get("resultados") or resultados,
+                vocabulario(rutas_configuradas(config, RAIZ_PROYECTO)),
+                (cfg_emp_ini.get("decisiones_lote") or {}).get("mapa_motivos"),
+                unanime_lote=int((cfg_emp_ini.get("decisiones_lote") or {}).get("unanime_lote", 6)),
+                formato_fecha_modulo=(cfg_emp_ini.get("perfil_extraccion") or {}).get("formato_fecha_modulo"),
+                nivel_partida=str((cfg_emp_ini.get("decisiones_lote") or {}).get("nivel_partida_01S", "proponer")))
+            # P53 · un protocolo que falló no tumba a los demás, pero se avisa
+            for fallo in salida["decisiones_lote"].get("errores") or []:
+                advertencias_persistencia.append(
+                    f"decisiones de lote: el protocolo {fallo.get('protocolo')} no se aplicó ({fallo.get('error')})")
+        except Exception as exc:                                  # noqa: BLE001
+            advertencias_persistencia.append(f"decisiones de lote no aplicadas: {type(exc).__name__}: {exc}")
     if ejecucion_id_aprendizaje:
         try:
             salida["aprendizaje"] = gestor_aprendizaje.finalizar_ejecucion_incremental(
@@ -1116,7 +1463,7 @@ def _validar_carpeta(carpeta: dict, config: dict, f2: dict,
         clave = str(img)
         if clave not in cache_ocr:
             try:
-                sin_datos = (gestor_aprendizaje.imagen_sin_datos(clave)
+                sin_datos = (gestor_aprendizaje.sin_datos_que_salta_ocr(clave)  # P47
                              if gestor_aprendizaje else None)
                 cache_ocr[clave] = ({"imagen": clave, "tokens": [], "lineas_texto": [],
                                      "texto_completo": "",
@@ -1307,7 +1654,7 @@ def _compacto(resultado_ocr: dict | None) -> dict | None:
         "variante_texto_completo", "dimensiones_originales",
         "intentos_ocr", "motor", "dispositivo", "advertencias_motor",
         "dimensiones", "estado_imagen", "modo_recorte", "tiempo_deteccion_seg",
-        "tiempo_ocr_seg", "numero_regiones", "zoom_aplicado", "roi_usado", "error",
+        "tiempo_ocr_seg", "numero_regiones", "lecturas_ocr_total", "zoom_aplicado", "roi_usado", "error",
         "qrs", "recortes", "modelo_visual_version", "huella_imagen",
         "orientaciones_regionales_usadas")}
 

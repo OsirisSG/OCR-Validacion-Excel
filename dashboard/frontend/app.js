@@ -953,7 +953,7 @@ function VistaResumen() {
   return html`
     ${(resumen.resumen_en_vivo || (s.pendiente || 0) > 0 || (calidadDecision.estimada_automatica || 0) > 0) && html`<div class="aviso alerta-info" role="status">
       <strong>Ejecución en curso:</strong> ${resumen.total_procesadas || 0} analizados · ${s.pendiente || resumen.pendientes_pipeline || 0} pendientes.
-      <span class="mono"> Decisiones: ${calidadDecision.confirmada || 0} confirmadas · ${calidadDecision.estimada_automatica || 0} estimadas automáticas · ${calidadDecision.abstencion || 0} en abstención · ${calidadDecision.pendiente || 0} pendientes.</span>
+      <span class="mono" data-traducir> Decisiones: ${calidadDecision.confirmada || 0} confirmadas · ${calidadDecision.estimada_automatica || 0} estimadas automáticas · ${calidadDecision.abstencion || 0} en abstención · ${calidadDecision.pendiente || 0} pendientes.</span>
       <strong>Los colores estimados no son mediciones confirmadas.</strong> Identifican candidatos automáticos con evidencia visual según las reglas actuales; la medición final sigue pendiente de validación temporal cuando así se indique. El resumen y la matriz usan la misma decisión del caso.
     </div>`}
     <div class="rejilla-kpi">
@@ -1426,7 +1426,7 @@ function VistaCarga() {
         <div class="opciones-idioma-exportacion">
           ${[["es","Español"],["en","English"],["de","Deutsch"]].map(([codigo,nombre]) => html`
             <label key=${codigo}><input type="checkbox" checked=${idiomasExportacion.includes(codigo)}
-              onChange=${() => alternarIdiomaExportacion(codigo)} /> ${nombre}</label>`)}
+              onChange=${() => alternarIdiomaExportacion(codigo)} /> ${window.banderaIdioma?.(codigo)} ${nombre}</label>`)}
         </div>
       </fieldset>
       <section class="base-plantillas">
@@ -1492,8 +1492,8 @@ function VistaCarga() {
       </div>
       <div class="progreso-resumen">
         <strong>${porcentaje.toFixed(1)}%</strong>
-        <span>${estado.procesadas || 0} de ${estado.total || "—"} carpetas listas</span>
-        <span>${estado.imagenes_procesadas || 0} de ${estado.imagenes_total || "—"} imágenes</span>
+        <span>${`${estado.procesadas || 0} de ${estado.total || "—"} carpetas listas`}</span>
+        <span>${`${estado.imagenes_procesadas || 0} de ${estado.imagenes_total || "—"} imágenes`}</span>
         <span>Tiempo restante estimado: ${pausando ? "Pausando…" : pausado ? "En pausa" : etaViva === null || etaViva === undefined
           ? (procesando ? "Calibrando…" : "—")
           : etaViva === 0 && procesando ? "Recalculando…" : fmtDuracion(etaViva)}</span>
@@ -2191,7 +2191,7 @@ function VistaTabla() {
     </div>
     ${filas.total > limite && html`<div class="paginacion" aria-label="Paginación del listado">
       <button class="boton" disabled=${pagina === 0} onClick=${() => setPagina((p) => p - 1)}>← Anterior</button>
-      <span>Página ${pagina + 1} de ${Math.ceil(filas.total / limite)}</span>
+      <span>${`Página ${pagina + 1} de ${Math.ceil(filas.total / limite)}`}</span>
       <button class="boton" disabled=${(pagina + 1) * limite >= filas.total}
         onClick=${() => setPagina((p) => p + 1)}>Siguiente →</button>
     </div>`}
@@ -2732,7 +2732,7 @@ function HerramientasRegion({item, bbox, poligono = null, pruebaId = null, onTex
       ${[["todas","Todas"],["utiles","Solo útiles"],["codigo","Códigos"],["datos","Fechas / valores"],["texto","Texto"]].map(([valor,etiqueta]) => html`
         <button type="button" class=${`boton boton-compacto ${filtroLecturas===valor ? "boton-primario" : ""}`}
           aria-pressed=${filtroLecturas===valor} onClick=${()=>setFiltroLecturas(valor)}>${etiqueta}</button>`)}
-      <small>${tarjetasVisibles.length} de ${tarjetas.length} orientaciones visibles</small>
+      <small>${`${tarjetasVisibles.length} de ${tarjetas.length} orientaciones visibles`}</small>
     </div>
     <div class="lista-candidatos-orientacion variantes-siempre-visibles">
       ${tarjetasVisibles.map((c) => {
@@ -4307,7 +4307,7 @@ function TarjetaVideoAirbag({ video, pruebaId, onSaved, bloqueado = false, revis
           ${modoZona ? html`<div><strong>1. ROI general:</strong> encierra una zona suficientemente amplia donde aparece la bolsa. <strong>2. Nacimiento:</strong> el zoom localizará dentro de ella el primer fragmento y podrás corregirlo a mano.</div>`
           : zonaAuto ? html`<div>
               <strong>${zonaBloqueada ? "REGIÓN MANUAL BLOQUEADA" : "REGIÓN AJUSTADA AUTOMÁTICAMENTE"}</strong>
-              <span class="mono">Cámara: ${tipoCamara || "sin etiqueta"} · X ${pct?.x ?? guion} % · Y ${pct?.y ?? guion} % · W ${pct?.w ?? guion} % · H ${pct?.h ?? guion} %</span>
+              <span class="mono" data-traducir>Cámara: ${tipoCamara || "sin etiqueta"} · X ${pct?.x ?? guion} % · Y ${pct?.y ?? guion} % · W ${pct?.w ?? guion} % · H ${pct?.h ?? guion} %</span>
               <small>${zonaEtiqueta}. ${zonaBloqueada ? "La región dibujada por ti se respeta; se muestra otra propuesta si hay deformación temporal." : fuenteZona === "deformacion_temporal_auto" ? "ROI definida automáticamente por movimiento local de la pieza, no confirma ruptura por sí sola." : "ROI automática: contrastar con el inicio real de ruptura."}</small>
             </div>`
           : html`<div><strong>Sin zona de interés</strong><small>Se analiza todo el cuadro. Usa “Marcar zona de interés” para enseñar dónde aparece primero la bolsa.</small></div>`}

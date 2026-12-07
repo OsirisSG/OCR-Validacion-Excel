@@ -27,7 +27,7 @@ def _puerto_libre(desde: int, intentos: int = 12) -> int | None:
 
 
 def abrir_panel_dudas(libro, validacion_json, config: dict | None = None, *, lanzar=None,
-                      abrir_navegador=None) -> dict:
+                      abrir_navegador=None, idioma: str | None = None) -> dict:
     cfg = (((config or {}).get("empresarial") or {}).get("panel_dudas")) or {}
     if not cfg.get("abrir_al_terminar", True):
         return {"abierto": False, "motivo": "desactivado en config.yaml"}
@@ -51,7 +51,9 @@ def abrir_panel_dudas(libro, validacion_json, config: dict | None = None, *, lan
                              start_new_session=os.name != "nt")
         url = f"http://127.0.0.1:{puerto}"
         abrir = abrir_navegador or webbrowser.open
-        threading.Timer(3.0, lambda: abrir(url)).start()
+        # P56 · el formulario abre en el idioma del Excel de la corrida (es/en/de)
+        destino = f"{url}/?lang={idioma}" if idioma in {"en", "de"} else url
+        threading.Timer(3.0, lambda: abrir(destino)).start()
         return {"abierto": True, "url": url, "libro": str(libro), "puerto": puerto}
     except Exception as exc:                                  # noqa: BLE001
         return {"abierto": False, "motivo": f"{type(exc).__name__}: {exc}"[:200]}

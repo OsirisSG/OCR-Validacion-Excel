@@ -6,7 +6,7 @@
    (`DialogoRangosApertura`), el mismo POST /api/pipeline, el mismo sondeo serial
    y el mismo exportador de Excel. No hay lógica de negocio nueva aquí.
 
-   Se carga ANTES de app.js y sólo publica `window.VistaSencilla`; usa los
+   Se carga ANTES de app.js y publica `window.VistaSencilla` y `window.banderaIdioma`; usa los
    ayudantes globales de app.js (html, t, pedirJSON, enviarJSON, useApi…) en el
    momento de pintar, cuando app.js ya está cargado. Sin dependencias ni red.
    ============================================================================= */
@@ -23,6 +23,15 @@
     { id: "otro", nombre: "Otro laboratorio", detalle: "Próximamente", disponible: false },
   ];
   const IDIOMAS = [["es", "Español"], ["en", "English"], ["de", "Deutsch"]];
+  // P56 · banderitas de idioma en SVG: Windows no dibuja los emoji de bandera y sin red no hay imágenes.
+  function banderaIdioma(codigo) {
+    const forma = {
+      es: html`<rect width="9" height="6" fill="#AA151B"/><rect y="1.5" width="9" height="3" fill="#F1BF00"/>`,
+      en: html`<rect width="9" height="6" fill="#012169"/><path d="M0 0L9 6M9 0L0 6" stroke="#fff" strokeWidth="1.2"/><path d="M0 0L9 6M9 0L0 6" stroke="#C8102E" strokeWidth=".45"/><path d="M4.5 0V6M0 3H9" stroke="#fff" strokeWidth="2"/><path d="M4.5 0V6M0 3H9" stroke="#C8102E" strokeWidth="1.2"/>`,
+      de: html`<rect width="9" height="2" fill="#000"/><rect y="2" width="9" height="2" fill="#D00"/><rect y="4" width="9" height="2" fill="#FFCE00"/>`,
+    }[codigo];
+    return forma ? html`<svg class="bandera" viewBox="0 0 9 6" aria-hidden="true" focusable="false">${forma}</svg>` : null;
+  }
   // Etapa del lote. «Detectar» = lo que hace el programa: busca 1ST/2ST en el nombre de la
   // carpeta, de las superiores y de las subcarpetas. Si no lo encuentra, hay que elegirla.
   const ETAPAS = [["", "Detectar"], ["1ST", "1ST"], ["2ST", "2ST"]];
@@ -191,7 +200,9 @@
           dato = await pedirJSON("/api/dudas/estado");
         }
         if (!dato.vivo || !dato.url) throw new Error(t("El formulario de dudas tardó demasiado en abrir. Inténtalo de nuevo."));
-        location.href = `${dato.url}/?volver=${encodeURIComponent(`${location.origin}/#/inicio`)}`;
+        // P56: el formulario abre en el mismo idioma que el dashboard
+        const idiomaUI = window.OCR_I18N?.get?.() || "es";
+        location.href = `${dato.url}/?volver=${encodeURIComponent(`${location.origin}/#/inicio`)}&lang=${encodeURIComponent(idiomaUI)}`;
       } catch (e) {
         setErrorEnvio(e.message);
         setAbriendoDudas(false);
@@ -443,7 +454,7 @@
             <div class="sen-segmentos" role="radiogroup" aria-labelledby="sen-idioma" data-sel=${IDIOMAS.findIndex(([c]) => c === idioma)}>
               ${IDIOMAS.map(([codigo, nombre]) => html`<button type="button" key=${codigo} role="radio"
                 aria-checked=${idioma === codigo} class=${idioma === codigo ? "sel" : ""}
-                onClick=${() => cambiarIdioma(codigo)}>${nombre}</button>`)}
+                onClick=${() => cambiarIdioma(codigo)}>${banderaIdioma(codigo)}${nombre}</button>`)}
             </div>
             <p class="sen-ayuda">${t("Idioma de la pantalla y del Excel.")}</p>
           </div>
@@ -488,5 +499,6 @@
   }
 
   window.VistaSencilla = VistaSencilla;
+  window.banderaIdioma = banderaIdioma;
   window.OCRModoSencillo = { CabeceraSencilla, rutaInicial, fijarModo, modoGuardado, LABORATORIOS };
 })();

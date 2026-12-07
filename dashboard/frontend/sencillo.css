@@ -277,3 +277,8 @@
 #sen-nombre-excel { width: 100%; margin-top: 8px; }
 .sen-casilla { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 14px; cursor: pointer; }
 .sen-casilla input { width: 18px; height: 18px; margin: 0; }
+
+/* P56 · banderitas de idioma (SVG en línea; Windows no dibuja los emoji de bandera) */
+.bandera { width: 18px; height: 12px; flex: none; display: inline-block; vertical-align: -1px; border-radius: 2px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, currentColor 25%, transparent); }
+.sen-segmentos button .bandera { margin-inline-end: 8px; }

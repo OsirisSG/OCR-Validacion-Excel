@@ -461,7 +461,8 @@ def ejecutar_pipeline(ruta_raiz: str | Path, config: dict | None = None,
     # P50 · el formulario de dudas se abre solo al terminar (nunca tumba la corrida)
     try:
         from utilidades.abrir_panel import abrir_panel_dudas
-        validacion["panel_dudas"] = abrir_panel_dudas(ruta_excel, validacion.get("archivo_salida"), config)
+        validacion["panel_dudas"] = abrir_panel_dudas(ruta_excel, validacion.get("archivo_salida"), config,
+                                                       idioma=idiomas[0])
     except Exception as exc:                                     # noqa: BLE001
         validacion["panel_dudas"] = {"abierto": False, "motivo": f"{type(exc).__name__}: {exc}"[:200]}
     validacion["idiomas_exportacion"] = idiomas
